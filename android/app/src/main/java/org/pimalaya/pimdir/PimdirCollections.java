@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -63,22 +64,38 @@ public final class PimdirCollections {
      * so calendars survive a contacts round.
      */
     public void replace(String accountEmail, String kind, List<Stored> collections) {
+        replace(accountEmail, kind, collections, null);
+    }
+
+    /**
+     * The same, then records {@code source} as syncing every collection
+     * listed ({@link #register}) in the same write; null registers none.
+     *
+     * <p>A roster a server declared: what it lists is synced by that source
+     * from this read on, so a copy or a move into one no pass listed is the
+     * source's own (pimdir STORAGE §15.6, SYNC §7).
+     */
+    public void replace(
+            String accountEmail, String kind, List<Stored> collections, String source) {
         String account = accounts.idOf(accountEmail);
         SQLiteDatabase db = store.getWritableDatabase();
 
         db.beginTransaction();
         try {
-            Set<String> listed = new HashSet<>();
+            Set<String> listed = new LinkedHashSet<>();
             for (Stored collection : collections) {
                 listed.add(collection.id);
                 upsert(db, collection, account, kind);
+            }
+            if (source != null) {
+                register(db, account, source, listed);
             }
 
             for (String stale : idsOf(db, account, kind)) {
                 // NOTE: a collection a queued action is anchored on stays
                 // until the drain settles the row, as STORAGE section 14
-                // says (collections_keep_queued would refuse the whole
-                // replace): a sent mailbox the server renamed while a
+                // says (the queue's ON DELETE RESTRICT would refuse the
+                // whole replace): a sent mailbox the server renamed while a
                 // message waits to go, say. The next replace takes it.
                 if (!listed.contains(stale) && !anchorsQueued(db, stale)) {
                     PimdirDb.exec(
@@ -191,7 +208,7 @@ public final class PimdirCollections {
         Set<String> readOnly = readOnly();
         List<String[]> rows = new ArrayList<>();
         String sql = PimdirSql.split(PimdirSql.of("LIST_COLLECTIONS"))[0];
-        try (Cursor cursor = store.getReadableDatabase().rawQuery(sql, null)) {
+        try (Cursor cursor = PimdirDb.typed(store.getReadableDatabase(), sql, new Object[0])) {
             while (cursor.moveToNext()) {
                 if (!kind.equals(cursor.getString(2))) {
                     continue;
@@ -230,6 +247,50 @@ public final class PimdirCollections {
     }
 
     /**
+     * Records {@code source} as syncing each of {@code collections} of
+     * {@code account} (an account id), answering how many {@code sources}
+     * rows it added: io-pimdir's {@code PimdirSourceStore::register} (pimdir
+     * STORAGE §15.6) over the canonical statements it runs.
+     *
+     * <p>Each collection ensured ({@code ensure_collection}), then a row with
+     * no checkpoint where the source holds none ({@code load_checkpoint},
+     * {@code upsert_checkpoint}): a load reads it as no sync state at all, so
+     * the source's first pass there is a full listing, and a row held keeps
+     * its checkpoint. One write, nested in the caller's transaction if any.
+     */
+    public static int register(
+            SQLiteDatabase db, String account, String source, Iterable<String> collections) {
+        int added = 0;
+        db.beginTransaction();
+        try {
+            for (String collection : collections) {
+                PimdirDb.exec(
+                        db,
+                        "ENSURE_COLLECTION",
+                        PimdirSql.values("collection", collection, "account", account));
+                Map<String, Object> key =
+                        PimdirSql.values("collection", collection, "source", source);
+                PimdirSql.Bound load = PimdirSql.bind("LOAD_CHECKPOINT", key);
+                try (Cursor cursor = PimdirDb.typed(db, load.sql, load.args)) {
+                    if (cursor.moveToFirst()) {
+                        continue;
+                    }
+                }
+                PimdirDb.exec(
+                        db,
+                        "UPSERT_CHECKPOINT",
+                        PimdirSql.values(
+                                "collection", collection, "source", source, "checkpoint", null));
+                added++;
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        return added;
+    }
+
+    /**
      * Restates the source's role and writability of known collections.
      *
      * <p>The role is pimdir's, writability the app's (no pimdir column). Apart
@@ -239,23 +300,63 @@ public final class PimdirCollections {
         SQLiteDatabase db = store.getWritableDatabase();
         db.beginTransaction();
         try {
-            // NOTE: the roles left first, so a default moving from one
-            // collection to another is never refused for being held twice.
-            for (Stored collection : collections) {
-                if (collection.role == null) {
-                    setRole(db, collection.id, null);
-                }
-            }
-            for (Stored collection : collections) {
-                if (collection.role != null) {
-                    setRole(db, collection.id, collection.role);
-                }
-            }
+            setRoles(db, collections);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
+        setWritable(collections);
+    }
 
+    /**
+     * A roster read that leaves the roster as it is: restates the role and
+     * writability of {@code collections} ({@link #restate}) and records
+     * {@code source} as syncing each one the account holds of {@code kind}
+     * ({@link #register}), in one write.
+     *
+     * <p>A collection the store does not hold is left to the next {@link
+     * #replace}, never ensured as a bare row.
+     */
+    public void restate(
+            String accountEmail, String kind, String source, List<Stored> collections) {
+        String account = accounts.idOf(accountEmail);
+        SQLiteDatabase db = store.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            Set<String> held = new HashSet<>(idsOf(db, account, kind));
+            List<String> declared = new ArrayList<>();
+            for (Stored collection : collections) {
+                if (held.contains(collection.id)) {
+                    declared.add(collection.id);
+                }
+            }
+            register(db, account, source, declared);
+            setRoles(db, collections);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        setWritable(collections);
+    }
+
+    /** Writes the roles of {@code collections}, in the caller's write. */
+    private static void setRoles(SQLiteDatabase db, List<Stored> collections) {
+        // NOTE: the roles left first, so a default moving from one
+        // collection to another is never refused for being held twice.
+        for (Stored collection : collections) {
+            if (collection.role == null) {
+                setRole(db, collection.id, null);
+            }
+        }
+        for (Stored collection : collections) {
+            if (collection.role != null) {
+                setRole(db, collection.id, collection.role);
+            }
+        }
+    }
+
+    /** Remembers which of {@code collections} the user may write into. */
+    private void setWritable(List<Stored> collections) {
         Set<String> readOnly = readOnly();
         for (Stored collection : collections) {
             if (collection.writable) {
@@ -332,11 +433,18 @@ public final class PimdirCollections {
         }
     }
 
-    /** Whether a queued action, pending or parked, is anchored on a collection. */
+    /**
+     * Whether a queued action, pending or parked, is anchored on a collection
+     * ({@code collection_holds_actions}, which {@code delete_collection} asks
+     * first).
+     */
     private static boolean anchorsQueued(SQLiteDatabase db, String collection) {
         try (Cursor cursor =
-                PimdirDb.query(db, "ANCHORS_QUEUED", PimdirSql.values("collection", collection))) {
-            return cursor.moveToFirst();
+                PimdirDb.query(
+                        db,
+                        "COLLECTION_HOLDS_ACTIONS",
+                        PimdirSql.values("collection", collection))) {
+            return cursor.moveToFirst() && cursor.getInt(0) == 1;
         }
     }
 

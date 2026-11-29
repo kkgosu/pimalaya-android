@@ -75,38 +75,29 @@ public class MailClient {
                                                 count))));
     }
 
-    /** One step of a Gmail or JMAP account's mail ({@link #stepped}). */
-    public NamedStep step(
-            MailSession session, StepRequest request, File dir, OfflineDriver store) {
-        return NamedStep.from(Replies.object(stepped(session, request, dir, store)));
-    }
-
-    /** One step of a Microsoft Graph account's mail ({@link #stepped}). */
-    public GraphStepReply graphStep(
-            MailSession session, StepRequest request, File dir, OfflineDriver store) {
-        return GraphStepReply.from(Replies.object(stepped(session, request, dir, store)));
-    }
-
     /**
-     * One step of an account's mail, read whole into files of {@code dir}.
+     * One step of a Gmail account's mail, read whole into files of
+     * {@code dir}.
      *
      * <p>The bridge asks {@code store} which listed messages it holds
-     * ({@link Native#mailStep}); the reply is raw, its shape the backend's.
+     * ({@link Native#mailStep}).
      */
-    private static String stepped(
+    public NamedStep step(
             MailSession session, StepRequest request, File dir, OfflineDriver store) {
         String mailbox = request.mailbox();
         String asked = request.toJson().toString();
-        return on(
-                session,
-                open ->
-                        Native.mailStep(
-                                open.transport(),
-                                open.handle(),
-                                mailbox == null ? "" : mailbox,
-                                asked,
-                                dir.getAbsolutePath(),
-                                store));
+        return NamedStep.from(
+                Replies.object(
+                        on(
+                                session,
+                                open ->
+                                        Native.mailStep(
+                                                open.transport(),
+                                                open.handle(),
+                                                mailbox == null ? "" : mailbox,
+                                                asked,
+                                                dir.getAbsolutePath(),
+                                                store))));
     }
 
     /**
@@ -246,18 +237,24 @@ public class MailClient {
         return reply.isNull("messageId") ? null : reply.optString("messageId", null);
     }
 
-    /** Moves one message into {@code target} on the server. */
-    public void relocate(MailSession session, MessageRef message, String target) {
-        Replies.object(
-                on(
-                        session,
-                        open ->
-                                Native.relocateMessage(
-                                        open.transport(),
-                                        open.handle(),
-                                        message.mailbox(),
-                                        message.id(),
-                                        target)));
+    /**
+     * Moves one message into {@code target} on the server, answering the
+     * handle the server states it took there (pimdir SYNC §4: an IMAP {@code
+     * COPYUID}, Graph's new id), null where it states none.
+     */
+    public String relocate(MailSession session, MessageRef message, String target) {
+        JSONObject reply =
+                Replies.object(
+                        on(
+                                session,
+                                open ->
+                                        Native.relocateMessage(
+                                                open.transport(),
+                                                open.handle(),
+                                                message.mailbox(),
+                                                message.id(),
+                                                target)));
+        return reply.isNull("assigned") ? null : reply.optString("assigned", null);
     }
 
     /**

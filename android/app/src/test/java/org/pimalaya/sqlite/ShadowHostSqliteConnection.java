@@ -60,6 +60,17 @@ public class ShadowHostSqliteConnection {
         return opened;
     }
 
+    /** How many connections to {@code path} are open now. */
+    public static synchronized int openNow(String path) {
+        int open = 0;
+        for (String each : OPEN.values()) {
+            if (each.equals(path)) {
+                open++;
+            }
+        }
+        return open;
+    }
+
     /**
      * The journal mode every statement setting one asked, with the path of
      * its connection, in order since the test began.
@@ -87,11 +98,28 @@ public class ShadowHostSqliteConnection {
         return modes;
     }
 
+    /** How setting the sync level to FULL reads. */
+    private static final java.util.regex.Pattern SYNCHRONOUS_FULL =
+            java.util.regex.Pattern.compile(
+                    "(?is).*\\bPRAGMA\\s+(?:\\w+\\.)?synchronous\\s*=\\s*'?FULL'?.*");
+
+    /** How many more statements setting FULL are prepared as none. */
+    private static int fullIgnored;
+
+    /**
+     * Prepares the next {@code times} statements setting the sync level to
+     * FULL as a statement doing nothing: a SQLite that applies none of them.
+     */
+    public static synchronized void ignoreSynchronousFull(int times) {
+        fullIgnored = times;
+    }
+
     @Resetter
     public static synchronized void reset() {
         OPEN.clear();
         BESIDE.clear();
         JOURNAL_MODES.clear();
+        fullIgnored = 0;
     }
 
     private static int sqliteFlags(int openFlags) {
@@ -175,6 +203,12 @@ public class ShadowHostSqliteConnection {
                             path == null ? "" : path,
                             mode.group(1).toUpperCase(java.util.Locale.ROOT)
                         });
+            }
+        }
+        synchronized (ShadowHostSqliteConnection.class) {
+            if (fullIgnored > 0 && SYNCHRONOUS_FULL.matcher(sql).matches()) {
+                fullIgnored -= 1;
+                return HostSqlite.nativePrepareStatement(connection, "SELECT 1 WHERE 0");
             }
         }
         return HostSqlite.nativePrepareStatement(connection, sql);

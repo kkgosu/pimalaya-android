@@ -57,6 +57,8 @@ public class ContactEnginePushTest {
         final List<String> calls = new ArrayList<>();
         final List<List<PushChange>> batches = new ArrayList<>();
         final Map<String, String> held = new LinkedHashMap<>();
+        /** The refs a batch refuses as they stand, as Graph answers a 400. */
+        final java.util.Set<String> refusing = new java.util.HashSet<>();
         final String bookId;
         int created;
 
@@ -132,6 +134,10 @@ public class ContactEnginePushTest {
             for (PushChange change : changes) {
                 String ref = change.ref();
                 if (ref.equals("n2")) {
+                    continue;
+                }
+                if (refusing.contains(ref)) {
+                    outcomes.add(new PushOutcome(ref, false, null, null, "HTTP 400 bad", true));
                     continue;
                 }
                 if (change.op() == PushOp.DESTROY) {
@@ -309,8 +315,11 @@ public class ContactEnginePushTest {
         return new PushChange(ref, PushOp.CREATE, null, vcard, null, List.of(), List.of());
     }
 
-    private static PushChange update(String ref, String id, String vcard, String base) {
-        return new PushChange(ref, PushOp.UPDATE, id, vcard, base, List.of(), List.of());
+    /** An update the round guards by the listing's state and its revision. */
+    private static PushChange update(
+            String ref, String id, String vcard, String base, String ifMatch) {
+        return new PushChange(
+                ref, PushOp.UPDATE, id, vcard, base, List.of(), List.of(), "t1", ifMatch);
     }
 
     private static PushChange destroy(String ref, String id) {
@@ -342,33 +351,46 @@ public class ContactEnginePushTest {
                         List.of(
                                 create("n1", vcard("n1", "New one")),
                                 books("a", "a", List.of("b1"), List.of()),
-                                update("b", "b", vcard("b", "B edited"), vcard("b", "B")),
+                                update("b", "b", vcard("b", "B edited"), vcard("b", "B"), "e-b"),
                                 destroy("c", "c"),
                                 books("d", "d", List.of(), List.of("b1")),
-                                update("n2", "n2", vcard("n2", "New two"), null))),
+                                update("n2", "n2", vcard("n2", "New two"), null, null))),
                 server.batches);
 
+        // NOTE: a JMAP round guards its updates, so a lone change is a round
+        // of one, answered as in the round.
         server.calls.clear();
         List<String> singles = singles(book);
         assertSameResults(
-                "[{\"handle\":\"n1\",\"accepted\":true,\"assigned\":\"srv-n1\","
-                        + "\"revision\":\"e-new\"}]",
+                "[{\"handle\":\"n1\",\"accepted\":true,\"assigned\":\"srv-n1\"}]",
                 singles.get(0));
         assertSameResults(
                 "[{\"handle\":\"a\",\"accepted\":true,\"assigned\":\"a\"}]", singles.get(1));
         assertSameResults(
-                "[{\"handle\":\"b\",\"accepted\":true,\"revision\":\"e-upd\"}]", singles.get(2));
-        assertSameResults("[{\"handle\":\"c\",\"accepted\":true}]", singles.get(3));
+                "[{\"handle\":\"b\",\"accepted\":true,\"revision\":\"k-b\"}]", singles.get(2));
+        assertSameResults("[{\"handle\":\"c\",\"accepted\":false}]", singles.get(3));
         assertSameResults("[{\"handle\":\"d\",\"accepted\":true}]", singles.get(4));
-        assertEquals(
-                List.of(
-                        "createCard " + book + " n1 " + quoted("n1", "New one"),
-                        "updateCardBooks a +[b1] -[]",
-                        "updateCard " + book + " uid-b b e-b " + quoted("b", "B edited") + " "
-                                + quoted("b", "B"),
-                        "deleteCard " + book + " uid-c c e-c",
-                        "updateCardBooks d +[] -[b1]"),
-                server.calls);
+        assertEquals(java.util.Collections.nCopies(5, "pushCards " + book), server.calls);
+    }
+
+    /**
+     * A change a batch refuses as it stands is answered refused, its reason
+     * the server's, for the engine to hold (pimdir SYNC §4); the round's other
+     * changes land.
+     */
+    @Test
+    public void aGraphRoundAnswersAChangeRefusedAsItStandsRefused() throws Exception {
+        String book = "msgraph://example/b1";
+        account("msgraph://example", book, "b1");
+        server.refusing.add("b");
+
+        assertSameResults(
+                "[{\"handle\":\"n1\",\"accepted\":true,\"assigned\":\"srv-n1\"},"
+                        + "{\"handle\":\"b\",\"accepted\":false,\"refused\":\"HTTP 400 bad\"}]",
+                push(
+                        book,
+                        change("add", "n1"),
+                        change("update", "b").put("ifMatch", "e-b")));
     }
 
     @Test
@@ -392,10 +414,10 @@ public class ContactEnginePushTest {
                         List.of(
                                 create("n1", vcard("n1", "New one")),
                                 create("a", vcard("a", "A")),
-                                update("b", "b", vcard("b", "B edited"), vcard("b", "B")),
+                                update("b", "b", vcard("b", "B edited"), vcard("b", "B"), "e-b"),
                                 destroy("c", "c"),
                                 destroy("d", "d"),
-                                update("n2", "n2", vcard("n2", "New two"), null))),
+                                update("n2", "n2", vcard("n2", "New two"), null, null))),
                 server.batches);
 
         server.calls.clear();

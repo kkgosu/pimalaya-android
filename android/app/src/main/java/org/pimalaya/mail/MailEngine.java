@@ -32,6 +32,7 @@ import org.pimalaya.pimdir.PimdirCollections;
 import org.pimalaya.pimdir.PimdirDb;
 import org.pimalaya.pimdir.PimdirItems;
 import org.pimalaya.pimdir.PimdirStorage;
+import org.pimalaya.pimdir.PimdirSummary;
 import org.pimalaya.pimdir.PimdirEngine;
 
 import java.io.File;
@@ -112,10 +113,10 @@ public final class MailEngine extends PimdirEngine {
 
     /** The bodies the account holds for {@link #upgrading}'s messages. */
     @Override
-    protected JSONObject lookup(JSONArray links) throws JSONException {
+    protected JSONObject lookup(JSONArray links, String collection) throws JSONException {
         return upgrading == null
                 ? new JSONObject().put("objects", new JSONObject())
-                : offline.lookupMessages(links, accountId);
+                : offline.lookupMessages(links, accountId, collection);
     }
 
     /**
@@ -290,7 +291,7 @@ public final class MailEngine extends PimdirEngine {
         List<Mailbox> ordered = new ArrayList<>(mailboxes);
         ordered.sort(
                 java.util.Comparator.comparingInt((Mailbox mailbox) -> rank(mailbox.role()))
-                        .thenComparing(mailbox -> mailbox.name(), String.CASE_INSENSITIVE_ORDER));
+                        .thenComparing(mailbox -> mailbox.label(), String.CASE_INSENSITIVE_ORDER));
         return ordered;
     }
 
@@ -679,7 +680,7 @@ public final class MailEngine extends PimdirEngine {
     private boolean sawHeld;
 
     /** The account's mailboxes as the store keeps them. */
-    private List<String> accountCollections() {
+    List<String> accountCollections() {
         String prefix = PimdirAccount.collectionId(accountId, "");
         List<String> collections = new ArrayList<>();
         for (MailStore.Edge edge : mail().edges()) {
@@ -725,8 +726,7 @@ public final class MailEngine extends PimdirEngine {
         List<Named> named = new ArrayList<>(items.size());
         for (Named item : items) {
             JSONObject summary = item.summary();
-            JSONObject mail = summary == null ? null : summary.optJSONObject("mail");
-            String messageId = mail == null ? null : mail.optString("message_id", null);
+            String messageId = PimdirSummary.messageIdOf(PimdirSummary.mailOf(summary));
             if (messageId == null || bound.containsKey(item.handle())) {
                 named.add(item);
                 continue;
@@ -1104,7 +1104,7 @@ public final class MailEngine extends PimdirEngine {
      * What a step over {@code only} (null for the account) asks the bridge.
      *
      * <p>About {@link MailStep#COUNT} unheld messages below the frontier,
-     * within the bound, after the JMAP {@link MailWindow#anchors}, over
+     * after the JMAP {@link MailWindow#anchors}, over
      * {@code mailboxes} (null for none); see {@link #stepRead}.
      */
     StepRequest stepRequest(String only, List<String> mailboxes) {
@@ -1116,19 +1116,17 @@ public final class MailEngine extends PimdirEngine {
                             ? MailWindow.since(context, accountId)
                             : MailWindow.since(context, accountId, only);
         }
-        String bound = MailScope.sinceOf(context, accountId);
         String mailbox = only == null ? null : mailboxOf(only);
         return new StepRequest(
                 mailbox,
                 MailStep.COUNT,
                 frontier,
-                bound,
                 MailWindow.anchors(context, accountId, mailbox),
                 mailboxes);
     }
 
     /**
-     * One Gmail or JMAP step read by the bridge, as {@code request} asks.
+     * One Gmail step read by the bridge, as {@code request} asks.
      *
      * <p>Each message read into a file of {@code dir}, {@link #counted}; the
      * bridge asks which of each page the store holds ({@link #held}).
@@ -1165,7 +1163,12 @@ public final class MailEngine extends PimdirEngine {
     /** A step's item as a listed member, its file and labels left out. */
     static Named named(NamedStepItem item) {
         return new Named(
-                item.flags(), item.handle(), item.linkId(), item.sortKey(), item.summary());
+                item.flags(),
+                item.handle(),
+                item.linkId(),
+                item.serverObjectId(),
+                item.sortKey(),
+                item.summary());
     }
 
     /** The handles {@link #sources} found gone while a download runs. */
@@ -1307,8 +1310,10 @@ public final class MailEngine extends PimdirEngine {
         // NOTE: a message gone is moved nowhere, so its target's create
         // goes as a delivered move's does elsewhere.
         boolean moved = true;
+        String assigned = null;
         try {
-            clients.mail().relocate(session, new MessageRef(mailbox, handle), mailboxOf(to));
+            assigned =
+                    clients.mail().relocate(session, new MessageRef(mailbox, handle), mailboxOf(to));
         } catch (RuntimeException failure) {
             // NOTE: refused, the move is held and its target's create with
             // it, pending behind the removal it is the target of.
@@ -1327,6 +1332,13 @@ public final class MailEngine extends PimdirEngine {
         // §4): only a relocation delivers the target's create.
         if (moved && accountWide()) {
             return result(handle, true, null, null).put("relocated", true);
+        }
+        // NOTE: the handle the server stated the member took in the target
+        // (an IMAP COPYUID, Graph's new id) lands the target's create on it
+        // in this push's write (pimdir SYNC §4), so no later listing lands
+        // it on another message stating the same Message-ID.
+        if (moved && assigned != null) {
+            return result(handle, true, assigned, null).put("relocated", true);
         }
         synchronized (locks.store) {
             String create = offline.pendingCreateOf(to, linkId);
@@ -1488,7 +1500,7 @@ public final class MailEngine extends PimdirEngine {
                     new PimdirCollections.Stored(
                             PimdirAccount.collectionId(accountId, mailbox.name()),
                             accountEmail,
-                            mailbox.name(),
+                            mailbox.label(),
                             null,
                             null));
         }

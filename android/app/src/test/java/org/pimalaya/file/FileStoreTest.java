@@ -157,7 +157,7 @@ public class FileStoreTest {
         assertEquals(
                 "a stand-in holds no body",
                 PimdirItems.META,
-                scalar("SELECT level FROM items WHERE link_id = ? AND object_hash IS NULL",
+                scalar("SELECT level FROM items WHERE link_id = ? AND object IS NULL",
                         "part:m1#2"));
         assertEquals(
                 "sorted on its name, lowercased",
@@ -288,7 +288,7 @@ public class FileStoreTest {
         try (Cursor cursor =
                 pimdir.getReadableDatabase()
                         .rawQuery(
-                                "SELECT object_hash FROM items WHERE collection = ? AND link_id = ?",
+                                "SELECT (SELECT o.hash FROM objects o WHERE o.id = items.object) FROM items WHERE collection = ? AND link_id = ?",
                                 new String[] {folder, first.linkId})) {
             assertTrue(cursor.moveToFirst());
             assertEquals("the copy holds the bytes", hash, cursor.getString(0));
@@ -368,6 +368,31 @@ public class FileStoreTest {
         assertTrue(files.files(folder).isEmpty());
         assertEquals(0, scalar("SELECT count(*) FROM objects WHERE hash = ?",
                 PimdirHash.of(bytes)));
+    }
+
+    /**
+     * A saved file is served only from a blob holding its name's bytes,
+     * never through a link (STORAGE §5, §7): one whose bytes fail the name
+     * goes to quarantine and is not served, and a link standing in a blob's
+     * place serves nothing.
+     */
+    @Test
+    public void aSavedFileIsServedOnlyFromABlobHoldingItsBytes() throws Exception {
+        String folder = files.createFolder("Inbox");
+        byte[] bytes = "hello".getBytes(StandardCharsets.UTF_8);
+        files.importFile(folder, "Hello.txt", "text/plain", file(bytes));
+        FileStore.StoredFile held = files.files(folder).get(0);
+        java.io.File blob = files.saved(held);
+        assertArrayEquals(bytes, bytes(blob));
+
+        java.nio.file.Files.write(blob.toPath(), "tampered".getBytes(StandardCharsets.UTF_8));
+        assertNull("bytes failing the name are not served", files.saved(held));
+        assertFalse("and they are moved aside", blob.exists());
+
+        java.io.File elsewhere = file(bytes);
+        java.nio.file.Files.createSymbolicLink(blob.toPath(), elsewhere.toPath());
+        assertNull("a link in a blob's place is not followed", items.blobFile(held.objectHash));
+        assertNull(files.saved(held));
     }
 
     @Test

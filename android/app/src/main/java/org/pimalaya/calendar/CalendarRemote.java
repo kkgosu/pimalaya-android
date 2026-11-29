@@ -482,28 +482,56 @@ final class CalendarRemote implements PhoneSpoke {
                 base.isEmpty() ? PhoneEvent.EMPTY : CalendarClient.projectEvent(base, now());
         CalendarMapping.Phone phone = phone(target, handle);
 
-        boolean revert = !target.writable || CalendarMapping.reverts(view, live, phone);
-        PhoneEvent merged = target.writable ? CalendarMapping.merge(view, live, phone) : null;
+        // NOTE: an entry stored as its server sent it, bytes that are not
+        // UTF-8, reads here as text with U+FFFD: an edit made over it would
+        // write those to the server, so it is refused and the phone's rows
+        // put back from the store (owner decision 2026-11-18).
+        String[] served = servedBase(collection, handle);
+        boolean refused =
+                served != null && target.writable && CalendarMapping.merge(view, live, phone) != null;
+        if (refused) {
+            Log.w("pimalaya", "phone edit on " + handle + " refused: the entry is not UTF-8");
+        }
+        boolean revert =
+                refused || !target.writable || CalendarMapping.reverts(view, live, phone);
+        PhoneEvent merged =
+                target.writable && !refused ? CalendarMapping.merge(view, live, phone) : null;
         String body = merged == null ? base : CalendarClient.applyEvent(base, edit(merged, target));
         if (merged != null) {
             Log.d("pimalaya", "phone edit on " + handle);
         }
         String token = PimdirHash.of(body);
 
+        // NOTE: stamped at the revision a listing names the rows at, which
+        // the engine records with the body it fetches (SYNC §5): stamped at
+        // another, the next listing would name a change nobody made, and a
+        // push over the stamp would miss its If-Match.
+        String listed = revision(target, handle);
         boolean stamped =
                 revert
-                        ? write(target, handle, body, observed)
-                        : stamp(target, handle, observed, token, projected(body));
+                        ? write(target, handle, body, observed, listed)
+                        : stamp(target, handle, observed, listed, projected(body));
         String revision =
-                stamped ? token : DIRTY + CalendarMapping.fingerprint(live);
+                stamped ? listed : DIRTY + CalendarMapping.fingerprint(live);
 
+        // NOTE: as a server listing carries it (CalendarSummaries), keyed as
+        // STORAGE §9 assigns: a bound entry keeps the key the store holds
+        // (PimdirEngine.keepBoundNames), a new one takes its UID.
+        Derived derived = CalendarSummaries.of(body);
         JSONObject item = new JSONObject();
         item.put("handle", handle);
-        item.put("linkId", handle);
-        item.put("hash", token);
-        item.put("body", body);
-        // NOTE: as a server listing carries it (CalendarSummaries).
-        Derived derived = CalendarSummaries.of(body);
+        item.put("linkId", CalendarSummaries.keyOf(derived, handle));
+        if (served == null) {
+            item.put("hash", token);
+            item.put("body", body);
+        } else {
+            // NOTE: unedited, so the bytes the store holds, not their text.
+            byte[] bytes = java.util.Base64.getDecoder().decode(served[1]);
+            derived = CalendarSummaries.of(bytes);
+            item.put("linkId", CalendarSummaries.keyOf(derived, handle));
+            item.put("hash", served[0]);
+            item.put("bodyBase64", served[1]);
+        }
         item.put("sortKey", derived == null ? "" : derived.sortKey());
         if (derived != null && derived.summary() != null) {
             item.put("summary", derived.summary());
@@ -655,9 +683,17 @@ final class CalendarRemote implements PhoneSpoke {
      */
     private boolean write(Target target, String handle, String body, List<Row> observed)
             throws JSONException {
+        return write(target, handle, body, observed, PimdirHash.of(body));
+    }
+
+    /**
+     * Writes an object's rows as {@link #write(Target, String, String, List)}
+     * does, stamped at {@code revision}.
+     */
+    private boolean write(Target target, String handle, String body, List<Row> observed,
+            String revision) throws JSONException {
         PhoneEvent view = CalendarClient.projectEvent(body, now());
         List<Row> desired = CalendarMapping.rows(view, phone(target, handle));
-        String token = PimdirHash.of(body);
         String projected = projected(body);
         int exceptions = 0;
         for (Row row : desired) {
@@ -666,7 +702,7 @@ final class CalendarRemote implements PhoneSpoke {
         for (Row row : desired) {
             row.values.put(Events.DIRTY, 0);
             row.values.put(Events.DELETED, 0);
-            row.values.put(Events.SYNC_DATA1, token);
+            row.values.put(Events.SYNC_DATA1, revision);
             if (row.values.get(Events.ORIGINAL_INSTANCE_TIME) == null) {
                 row.values.put(Events.SYNC_DATA2, String.valueOf(exceptions));
                 row.values.put(Events.SYNC_DATA4, projected);
@@ -683,7 +719,7 @@ final class CalendarRemote implements PhoneSpoke {
         } catch (OperationApplicationException moved) {
             return false;
         } catch (TransactionTooLargeException large) {
-            return split(target, handle, plan, guards, body, observed);
+            return split(target, handle, plan, guards, body, observed, revision);
         } catch (RemoteException failure) {
             throw new RuntimeException(failure);
         }
@@ -697,8 +733,8 @@ final class CalendarRemote implements PhoneSpoke {
      * rows span transactions.
      */
     private boolean split(Target target, String handle, List<Write> plan,
-            List<ContentProviderOperation> guards, String body, List<Row> observed)
-            throws JSONException {
+            List<ContentProviderOperation> guards, String body, List<Row> observed,
+            String revision) throws JSONException {
         List<Write> inserts = new ArrayList<>();
         Map<Integer, Integer> moved = new HashMap<>();
         for (int index = 0; index < plan.size(); index++) {
@@ -715,7 +751,7 @@ final class CalendarRemote implements PhoneSpoke {
             if (!inserts.isEmpty()) {
                 apply(guards, inserts, target, true);
                 return write(target, handle, body,
-                        observed == null ? null : rows(target, handle, true));
+                        observed == null ? null : rows(target, handle, true), revision);
             }
 
             List<ContentProviderOperation> clean = new ArrayList<>(guards);
@@ -951,6 +987,25 @@ final class CalendarRemote implements PhoneSpoke {
             return token;
         }
         return DIRTY + CalendarMapping.fingerprint(rows(target, handle, false));
+    }
+
+    /**
+     * The phone's base as the store holds it, {@code [hash, base64]}, where
+     * its bytes are not UTF-8 (an entry kept as its server sent it); null
+     * otherwise, the base's text then being its bytes.
+     */
+    private String[] servedBase(String collection, String handle) throws JSONException {
+        JSONObject row = offline.loadRow(collection, handle);
+        if (row == null) {
+            return null;
+        }
+        boolean based = !row.isNull("baseVcard") && !row.optString("baseVcard", "").isEmpty();
+        String object = row.optString(based ? "baseObject" : "object", null);
+        boolean lossy = row.optBoolean(based ? "baseLossy" : "lossy");
+        if (!lossy || object == null) {
+            return null;
+        }
+        return new String[] {object, offline.base64Of(object)};
     }
 
     /**

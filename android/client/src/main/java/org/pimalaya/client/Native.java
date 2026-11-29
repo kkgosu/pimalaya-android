@@ -228,6 +228,13 @@ final class Native {
     static native String pimdirHashFile(String path);
 
     /**
+     * The columns a whole flag set, a JSON array, is written as (STORAGE
+     * §13): {@code {marks, keywords}}, or {@code {error}} for a flag the
+     * store cannot hold.
+     */
+    static native String pimdirFlags(String flags);
+
+    /**
      * The versions a store is created with and opened at.
      *
      * <p>{@code {formatVersion, syncVersion, derivation, version, hashAlgo}}.
@@ -273,7 +280,7 @@ final class Native {
      * §9): {@code {policy?, source, item?, bindings, placement, overruling?}}.
      *
      * <p>Returns {@code {object?, conflicted, conflictObject?, sharedObject?,
-     * diverged, keptShared}} or {@code {error}}.
+     * diverged, keptShared, unsummarized, lost?}} or {@code {error}}.
      */
     static native String pimdirMerge(String input);
 
@@ -337,7 +344,8 @@ final class Native {
      *
      * <p>{@code mailbox} empty for the account, {@code request} a
      * {@link StepRequest}; {@code store} answers {@code {op: "held", handles}}
-     * a page at a time. Returns {@link NamedStep} or {@link GraphStepReply}.
+     * a page at a time. Returns {@link NamedStep}; an IMAP or Graph account
+     * steps from the store and is refused.
      */
     static native String mailStep(
             Transport transport,
@@ -614,7 +622,9 @@ final class Native {
      * Pushes an edited object back to its calendar, guarded by any ETag.
      *
      * <p>The account's address makes Google and JMAP announce a meeting it
-     * organizes. Returns {@code {etag}}, the new ETag or null.
+     * organizes; {@code anchor}, the phone's zone as a {@code VTIMEZONE} (empty
+     * for none), is what Google and Graph read a floating time in. Returns
+     * {@code {etag}}, the new ETag or null.
      */
     static native String updateEvent(
             Transport transport,
@@ -622,7 +632,8 @@ final class Native {
             String calendarUrl,
             String id,
             String ical,
-            String etag);
+            String etag,
+            String anchor);
 
     /**
      * The object a new entry starts from, with RFC 5545's required properties.
@@ -648,7 +659,8 @@ final class Native {
             String account,
             String calendarUrl,
             String id,
-            String ical);
+            String ical,
+            String anchor);
 
     /**
      * Moves one object into another calendar of the account, guarded by any
@@ -867,14 +879,25 @@ final class Native {
     static native String pimdirIndexHits(
             PimdirIndex.Steps index, String query, String order, long now);
 
-    /** One page of a query's hits described: {@code {hits, more}} or {@code {refused}}. */
+    /**
+     * Every hit of a mail search with its coverage per account: {@code {hits,
+     * coverage}} or {@code {refused}}.
+     */
+    static native String pimdirIndexMailHits(
+            PimdirIndex.Steps index, String query, String scope, long now);
+
+    /**
+     * One page of a query's hits described, past the page cursor {@code
+     * after} (empty from the first hit): {@code {hits, more, cursor?}} or
+     * {@code {refused}}.
+     */
     static native String pimdirIndexSearch(
             PimdirIndex.Steps index,
             String blobs,
             String query,
             String order,
             int limit,
-            int offset,
+            String after,
             long now);
 
     /**

@@ -9,6 +9,7 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.pimalaya.client.Derived;
 import org.pimalaya.client.Flags;
 import org.pimalaya.client.PimalayaException;
 import org.pimalaya.client.PimdirSql;
@@ -53,6 +54,12 @@ public final class PimdirStorage {
     private final PimdirDb store;
     private final PimdirBlobs blobs;
     private final PimdirItems items;
+
+    /**
+     * The target and the source a copy or a move this thread runs stages
+     * its create under ({@link #stageInto}), else unset.
+     */
+    private final ThreadLocal<String[]> staging = new ThreadLocal<>();
 
     /** The seam over {@code store}. */
     public PimdirStorage(PimdirDb store) {
@@ -147,6 +154,25 @@ public final class PimdirStorage {
     private static final String ESCAPED = "esc:";
 
     /**
+     * The name a create is filed under on a server that takes the client's:
+     * {@link #statedOf}, else a fresh one for a key the writer derived
+     * ({@code hash:}, {@code dup:}, {@code alt:}), which names no identity
+     * and is never pushed as one (STORAGE §9).
+     */
+    public static String resourceOf(String handle) {
+        String name = nameOf(handle);
+        for (String derived : DERIVED) {
+            if (name.startsWith(derived)) {
+                return java.util.UUID.randomUUID().toString();
+            }
+        }
+        return statedOf(handle);
+    }
+
+    /** The prefixes of the keys a writer derives (STORAGE §9). */
+    private static final String[] DERIVED = {"alt:", "hash:", "dup:"};
+
+    /**
      * The collection's placements and sync cursor, replying to a load yield.
      *
      * <p>Retained rows are left out (SPEC.md §11), staged tombstones kept or
@@ -158,7 +184,7 @@ public final class PimdirStorage {
     public JSONObject loadCollection(String collection, JSONObject scope) throws JSONException {
         SQLiteDatabase db = store.getReadableDatabase();
         String stored = collectionOf(collection);
-        String source = sourceOf(collection);
+        String source = sourceIn(collection);
         JSONObject reply = new JSONObject();
         JSONArray placements = new JSONArray();
         reply.put("placements", placements);
@@ -178,43 +204,83 @@ public final class PimdirStorage {
         if ("handles".equals(kind) && (named == null || named.length() == 0)) {
             return reply;
         }
+        // NOTE: a selection naming no link projects nothing, so nothing of
+        // the collection is read (io-pimdir eee1c47): a delta owing nothing,
+        // the common background pass, reads its sync state alone.
+        List<String> owing =
+                "owing".equals(kind) ? owing(db, named, stored, source) : null;
+        JSONArray links = "links".equals(kind) ? scope.optJSONArray("links") : null;
+        if ((owing != null && owing.isEmpty())
+                || ("links".equals(kind) && (links == null || links.length() == 0))) {
+            return reply;
+        }
 
         JSONArray conflicted = new JSONArray();
         JSONArray offered = new JSONArray();
-        try (Cursor cursor = PimdirDb.query(db, scoped(db, scope, stored, source))) {
-            while (cursor.moveToNext()) {
-                // NOTE: one placement per item the source binds, and one
-                // create per item it does not bind but the store holds a body
-                // for (SYNC §3). An item that is neither is projected for
-                // nobody: handing it over under a provisional handle would
-                // have a complete round read it as a member the remote lost
-                // and retire it, taking the body a reader had stored.
-                if (cursor.isNull(5) && cursor.isNull(2)) {
-                    continue;
-                }
-                // NOTE: nor is a removal this source already carried out,
-                // waiting on another source: it is no create here.
-                if (cursor.isNull(5) && cursor.getInt(13) == 1) {
-                    continue;
-                }
-                JSONObject placement = placementOf(collection, cursor);
-                placements.put(placement);
-                // NOTE: a copy the store offers the source is no create of
-                // the source's own (SYNC §3, §6).
-                if (cursor.isNull(5) && "created".equals(placement.getString("status"))) {
-                    offered.put(placement.getString("handle"));
-                }
-                // NOTE: the item's own conflict, which an edit meets beside
-                // its binding's (SYNC §7): a placement projecting a conflict
-                // the load does not state reads as one nobody has read, which
-                // no resolution settles.
-                if (!cursor.isNull(14) && cursor.getInt(14) == 1) {
-                    JSONObject item = new JSONObject();
-                    item.put("handle", placement.getString("handle"));
-                    if (!cursor.isNull(19)) {
-                        item.put("object", cursor.getString(19));
+        JSONArray folded = new JSONArray();
+        List<PimdirSql.Bound> reads = new ArrayList<>();
+        reads.add(scoped(scope, stored, source, owing));
+        for (int read = 0; read < reads.size(); read++) {
+            try (Cursor cursor = PimdirDb.query(db, reads.get(read))) {
+                while (cursor.moveToNext()) {
+                    // NOTE: one placement per item the source binds, and one
+                    // create per item it does not bind but the store holds a
+                    // body for (SYNC §3). An item that is neither is projected
+                    // for nobody: handing it over under a provisional handle
+                    // would have a complete round read it as a member the
+                    // remote lost and retire it, taking the body a reader had
+                    // stored.
+                    if (cursor.isNull(5) && cursor.isNull(2)) {
+                        continue;
                     }
-                    conflicted.put(item);
+                    // NOTE: nor is a removal this source already carried out,
+                    // waiting on another source: it is no create here.
+                    if (cursor.isNull(5) && cursor.getInt(13) == 1) {
+                        continue;
+                    }
+                    // NOTE: nor is an item under a hash: key, which asserts no
+                    // identity another source could hold (SYNC §9), so it is
+                    // offered to none.
+                    if (cursor.isNull(5) && cursor.getString(0).startsWith("hash:")) {
+                        continue;
+                    }
+                    JSONObject placement = placementOf(collection, cursor);
+                    placements.put(placement);
+                    // NOTE: a copy the store offers the source is no create of
+                    // the source's own (SYNC §3, §6).
+                    if (cursor.isNull(5) && "created".equals(placement.getString("status"))) {
+                        offered.put(placement.getString("handle"));
+                    }
+                    // NOTE: the item's own conflict, which an edit meets beside
+                    // its binding's (SYNC §7): a placement projecting a
+                    // conflict the load does not state reads as one nobody has
+                    // read, which no resolution settles.
+                    if (!cursor.isNull(14) && cursor.getInt(14) == 1) {
+                        JSONObject item = new JSONObject();
+                        item.put("handle", placement.getString("handle"));
+                        if (!cursor.isNull(19)) {
+                            item.put("object", cursor.getString(19));
+                        }
+                        conflicted.put(item);
+                    }
+                    // NOTE: a body another source folded in since this binding
+                    // last agreed with the item, its shared body or else its
+                    // base's, is propagation the source owes (SYNC §5, §9),
+                    // never its own edit: left out, a server edit meeting it
+                    // reads as the source's own conflict.
+                    if (folded(cursor)) {
+                        folded.put(placement.getString("handle"));
+                    }
+                }
+            }
+            // NOTE: a handle scope reads every other member of a mail
+            // collection stating a loaded member's Message-ID beside it, so an
+            // upgrade links no body by agreement into a collection holding two
+            // of them (SYNC §6, STORAGE §14).
+            if (read == 0 && "handles".equals(kind)) {
+                PimdirSql.Bound siblings = mintedSiblings(db, stored, source, placements);
+                if (siblings != null) {
+                    reads.add(siblings);
                 }
             }
         }
@@ -223,6 +289,9 @@ public final class PimdirStorage {
         }
         if (offered.length() > 0) {
             reply.put("offered", offered);
+        }
+        if (folded.length() > 0) {
+            reply.put("folded", folded);
         }
         held(db, stored, placements, reply);
         superseded(db, stored, source, placements, reply);
@@ -497,12 +566,12 @@ public final class PimdirStorage {
      * what may owe the source a push ({@link #owing}).
      */
     private static PimdirSql.Bound scoped(
-            SQLiteDatabase db, JSONObject scope, String collection, String source)
+            JSONObject scope, String collection, String source, List<String> owing)
             throws JSONException {
         Map<String, Object> values = PimdirSql.values("collection", collection, "source", source);
         String kind = scope == null ? "all" : scope.optString("kind", "all");
         if ("owing".equals(kind)) {
-            values.put("links", owing(db, scope.optJSONArray("handles"), collection, source));
+            values.put("links", owing);
             return PimdirSql.bind("LOAD_PLACEMENTS_BY_LINK", values);
         }
         JSONArray named =
@@ -530,6 +599,47 @@ public final class PimdirStorage {
         values.put("handles", named);
         values.put("names", names);
         return PimdirSql.bind("LOAD_PLACEMENTS_BY_HANDLE", values);
+    }
+
+    /**
+     * The read of the members a mail collection holds minted from the bare
+     * link ids among {@code placements} ({@code list_minted_links}) and not
+     * loaded yet, as io-pimdir's {@code Handles} load reads them; null for
+     * none, or for another kind.
+     */
+    private PimdirSql.Bound mintedSiblings(SQLiteDatabase db, String collection, String source,
+            JSONArray placements) throws JSONException {
+        if (!isMail(db, collection)) {
+            return null;
+        }
+        Set<String> loaded = new HashSet<>();
+        List<String> hints = new ArrayList<>();
+        for (int index = 0; index < placements.length(); index++) {
+            String linkId = placements.getJSONObject(index).getString("linkId");
+            loaded.add(linkId);
+            if (!PimdirItems.derived(linkId)) {
+                hints.add(linkId);
+            }
+        }
+        if (hints.isEmpty()) {
+            return null;
+        }
+        List<String> siblings = new ArrayList<>();
+        Map<String, Object> values = PimdirSql.values("collection", collection);
+        values.put("links", hints);
+        try (Cursor cursor = PimdirDb.query(db, PimdirSql.bind("LIST_MINTED_LINKS", values))) {
+            while (cursor.moveToNext()) {
+                if (!loaded.contains(cursor.getString(0))) {
+                    siblings.add(cursor.getString(0));
+                }
+            }
+        }
+        if (siblings.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> read = PimdirSql.values("collection", collection, "source", source);
+        read.put("links", siblings);
+        return PimdirSql.bind("LOAD_PLACEMENTS_BY_LINK", read);
     }
 
     /**
@@ -619,6 +729,27 @@ public final class PimdirStorage {
             if (!cursor.isNull(18)) {
                 placement.put("sender", cursor.getString(18));
             }
+            // NOTE: and what its body told, which a listing never restates
+            // over a held body (SYNC §6, Annex A.1).
+            if (!cursor.isNull(20)) {
+                placement.put("size", cursor.getLong(20));
+            }
+            if (!cursor.isNull(21)) {
+                placement.put("attachment", cursor.getInt(21) == 1);
+            }
+            if (!cursor.isNull(22)) {
+                placement.put("invitation", cursor.getString(22));
+            }
+        }
+        // NOTE: a file's summary whole, its size the held body's (Annex A.7).
+        if (!cursor.isNull(23)) {
+            placement.put(
+                    "summary",
+                    PimdirSummary.file(
+                            cursor.getString(23),
+                            cursor.isNull(24) ? null : cursor.getString(24),
+                            cursor.isNull(25) ? null : cursor.getLong(25),
+                            cursor.isNull(26) ? null : cursor.getString(26)));
         }
         if (!cursor.isNull(11)) {
             placement.put("conflictRevision", cursor.getString(11));
@@ -665,6 +796,11 @@ public final class PimdirStorage {
                 placement.put("origin", destination);
             }
         }
+        // NOTE: the server's id of the member's content, as the source last
+        // stated it (SYNC §4), left out when it stated none.
+        if (!cursor.isNull(28)) {
+            placement.put("serverObjectId", cursor.getString(28));
+        }
         return placement;
     }
 
@@ -676,19 +812,22 @@ public final class PimdirStorage {
      * and is retired: both silently lose the change.
      */
     private static String statusOf(Cursor cursor) {
-        // NOTE: a divergence wins over every rule below.
+        // NOTE: a bound tombstone wins over every rule below, whatever
+        // conflict stands (SYNC §3, draft-15): a delete settles none, the
+        // binding's conflict_revision it carries beating the delete, and an
+        // item's conflict holds no delete back. It keeps its content, so a
+        // later edit still beats the delete.
+        boolean bound = !cursor.isNull(5);
+        if (cursor.getInt(13) == 1 && bound) {
+            return "tombstone";
+        }
+
+        // NOTE: then a divergence, on every live binding.
         boolean conflicted =
                 (!cursor.isNull(10) && cursor.getInt(10) == 1)
                         || (!cursor.isNull(14) && cursor.getInt(14) == 1);
         if (conflicted) {
             return "conflict";
-        }
-
-        // NOTE: a bound tombstone keeps its content, so a later edit still
-        // beats the delete.
-        boolean bound = !cursor.isNull(5);
-        if (cursor.getInt(13) == 1 && bound) {
-            return "tombstone";
         }
 
         // NOTE: a create is an item nothing agreed on here: bound without base,
@@ -757,7 +896,7 @@ public final class PimdirStorage {
      */
     private JSONObject originOf(String collection, String linkId, String object)
             throws JSONException {
-        Map<String, Object> values = accountWide(collection, linkId);
+        Map<String, Object> values = cardWide(collection, linkId);
         values.put("object", object);
         return holder("BOUND_ELSEWHERE", values);
     }
@@ -853,15 +992,19 @@ public final class PimdirStorage {
         return cardOriginOf(engineCollection, linkId, object) != null;
     }
 
-    /** Whether another book stages a pending create's body as its edit. */
-    public boolean cardCarried(String engineCollection, String linkId) {
+    /** The other books that stage a pending create's body as their edit. */
+    public List<String> cardCarriers(String engineCollection, String linkId) {
+        List<String> carriers = new ArrayList<>();
         try (Cursor cursor =
                 PimdirDb.query(
                         store.getReadableDatabase(),
                         "CARD_CARRIED",
                         cardWide(engineCollection, linkId))) {
-            return cursor.moveToFirst();
+            while (cursor.moveToNext()) {
+                carriers.add(cursor.getString(0));
+            }
         }
+        return carriers;
     }
 
     /** The link ids of the pending creates superseding a bound member. */
@@ -989,8 +1132,8 @@ public final class PimdirStorage {
     }
 
     /**
-     * A card's lookup bindings: its collection, link id and source, the
-     * account read from the roster by the statement itself.
+     * A lookup's bindings by the roster: its collection, link id and source,
+     * the account read from the roster by the statement itself.
      */
     private static Map<String, Object> cardWide(String collection, String linkId) {
         return PimdirSql.values(
@@ -1021,16 +1164,19 @@ public final class PimdirStorage {
      * (replicas sharing a UID diverge).
      */
     public JSONObject lookupObjects(JSONArray links) throws JSONException {
-        return lookupObjects(links, null);
+        return lookupObjects(links, null, null);
     }
 
     /**
-     * {@link #lookupObjects(JSONArray)} within one account's collections.
+     * {@link #lookupObjects(JSONArray)} within one account's collections, each
+     * holder with the server object id the binding of {@code collection}'s
+     * source states (SYNC §6), none for a null collection.
      *
      * <p>STORAGE §14 binds the caller's account: across accounts a link id is
      * not a fact. A null account means every account's.
      */
-    public JSONObject lookupObjects(JSONArray links, String account) throws JSONException {
+    public JSONObject lookupObjects(JSONArray links, String account, String collection)
+            throws JSONException {
         SQLiteDatabase db = store.getReadableDatabase();
         JSONObject objects = new JSONObject();
 
@@ -1040,7 +1186,10 @@ public final class PimdirStorage {
                     PimdirDb.query(
                             db,
                             "HELD_OBJECT",
-                            PimdirSql.values("link_id", linkId, "account", account))) {
+                            PimdirSql.values(
+                                    "link_id", linkId,
+                                    "account", account,
+                                    "source", collection == null ? null : sourceOf(collection)))) {
                 held(objects, linkId, cursor);
             }
         }
@@ -1053,14 +1202,18 @@ public final class PimdirStorage {
     /**
      * {@link #lookupObjects} for an account's messages: every holder of each
      * key, never a derived one, the engine linking a body only from a row
-     * agreeing with the message (SYNC §6).
+     * agreeing with the message (SYNC §6), and never from one whose binding
+     * of {@code collection}'s source states another server object id.
      */
-    public JSONObject lookupMessages(JSONArray links, String account) throws JSONException {
+    public JSONObject lookupMessages(JSONArray links, String account, String collection)
+            throws JSONException {
         SQLiteDatabase db = store.getReadableDatabase();
         JSONObject objects = new JSONObject();
+        String source = collection == null ? null : sourceOf(collection);
         for (int index = 0; index < links.length(); index++) {
             String linkId = links.getString(index);
-            Map<String, Object> values = PimdirSql.values("link_id", linkId, "account", account);
+            Map<String, Object> values =
+                    PimdirSql.values("link_id", linkId, "account", account, "source", source);
             try (Cursor cursor = PimdirDb.query(db, "HELD_MESSAGE_OBJECT", values)) {
                 held(objects, linkId, cursor);
             }
@@ -1091,6 +1244,7 @@ public final class PimdirStorage {
             putText(object, "subject", cursor, 2);
             putText(object, "date", cursor, 3);
             putText(object, "sender", cursor, 4);
+            putText(object, "server_object_id", cursor, 5);
             holders.put(object);
         }
         if (holders.length() > 0) {
@@ -1108,6 +1262,8 @@ public final class PimdirStorage {
         settling = new HashSet<>();
         claimed = claimedKeys(writes);
         retired = new LinkedHashSet<>();
+        written = new HashSet<>();
+        taken = new LinkedHashMap<>();
         try {
             Map<String, byte[]> bodies = new HashMap<>();
             List<JSONObject> stamps = new ArrayList<>();
@@ -1139,6 +1295,9 @@ public final class PimdirStorage {
                         break;
                     case "deliverPlacement":
                         deliver(db, op);
+                        break;
+                    case "landPlacement":
+                        land(db, op);
                         break;
                     case "setCheckpoint":
                         setCheckpoint(db, op);
@@ -1185,6 +1344,11 @@ public final class PimdirStorage {
                 }
             }
 
+            // NOTE: two members of one mail collection stating one
+            // Message-ID share no body unless their server says so (SYNC
+            // §6): once the batch applied, as io-pimdir's hub releases it.
+            releaseShared(db);
+
             // NOTE: an item the batch retired and left so, which its account
             // holds live elsewhere with the same body, or, bodiless, in a
             // row agreeing with it, moved rather than went: purged, the
@@ -1222,6 +1386,8 @@ public final class PimdirStorage {
             settling = null;
             claimed = null;
             retired = null;
+            written = null;
+            taken = null;
             PimdirItems.unlinkCollected(store, db, blobs);
         }
     }
@@ -1297,6 +1463,156 @@ public final class PimdirStorage {
         PimdirDb.changed(db, PimdirSql.bind("PURGE_ITEM", purged));
         adjustRefcount(db, object, null);
         adjustRefcount(db, conflict, null);
+    }
+
+    /**
+     * Releases the body a member under a bare mail key shares with a member
+     * minted from it that took it in this batch ({@link #taken}), as
+     * io-pimdir's {@code PimdirHub::release_shared} does (SYNC §6, STORAGE
+     * §9, §11.4): back to meta for the next upgrade to fetch, as a release
+     * leaves it. A member the batch wrote, one needing its body as a release
+     * keeps it, one a source states the minted member's server object id
+     * for, and one another member minted from its key held the body beside
+     * already keep it.
+     */
+    private void releaseShared(SQLiteDatabase db) throws JSONException {
+        Set<String> released = new HashSet<>();
+        for (Map.Entry<String, String> entry : taken.entrySet()) {
+            String[] parts = entry.getKey().split("\n", 2);
+            String collection = parts[0];
+            String minted = parts[1];
+            String object = entry.getValue();
+            Map<String, Object> item = PimdirItems.key(collection, minted);
+            if (one(db, "ITEM_LIVE_HELD", item) == null
+                    || !object.equals(one(db, "ITEM_OBJECT", item))) {
+                continue;
+            }
+            for (String hint : mintedFrom(minted)) {
+                String key = collection + "\n" + hint;
+                if (PimdirItems.derived(hint) || written.contains(key) || released.contains(key)
+                        || !releases(db, collection, hint, object)
+                        || sameContent(db, collection, hint, minted)
+                        || sharedBefore(db, collection, hint, object)) {
+                    continue;
+                }
+                Log.d("pimalaya", hint + " shares its body with a member minted from it, released");
+                int pins = 1;
+                JSONObject bindings = bindingsOf(db, collection, hint);
+                for (java.util.Iterator<String> it = bindings.keys(); it.hasNext(); ) {
+                    JSONObject binding = bindings.getJSONObject(it.next());
+                    JSONObject base = binding.optJSONObject("base");
+                    if (base != null && object.equals(base.optString("object", null))) {
+                        pins++;
+                    }
+                    if (object.equals(binding.optString("sharedObject", null))) {
+                        pins++;
+                    }
+                }
+                Map<String, Object> values = PimdirItems.key(collection, hint);
+                values.put("object_hash", object);
+                PimdirDb.exec(db, "RELEASE_ITEM_BODY", values);
+                PimdirItems.adjust(db, object, -pins);
+                released.add(key);
+            }
+        }
+    }
+
+    /**
+     * Whether the live item under {@code linkId} may let {@code object} go
+     * as a release does (STORAGE §11.4): it holds it unconflicted, bound by
+     * every source of its collection, each binding unconflicted and based
+     * on that body or none, so no push nor propagation waits for it.
+     */
+    private boolean releases(SQLiteDatabase db, String collection, String linkId, String object)
+            throws JSONException {
+        String[] item = heldItem(db, collection, linkId);
+        if (item == null || !object.equals(item[0]) || !"0".equals(item[1])
+                || one(db, "ITEM_LIVE_HELD", PimdirItems.key(collection, linkId)) == null) {
+            return false;
+        }
+        JSONObject bindings = bindingsOf(db, collection, linkId);
+        if (bindings.length() == 0) {
+            return false;
+        }
+        for (String source : sourcesOf(db, collection)) {
+            if (!bindings.has(source)) {
+                return false;
+            }
+        }
+        for (java.util.Iterator<String> it = bindings.keys(); it.hasNext(); ) {
+            JSONObject binding = bindings.getJSONObject(it.next());
+            JSONObject base = binding.optJSONObject("base");
+            if (binding.optBoolean("conflicted") || base == null
+                    || (base.has("object") && !object.equals(base.getString("object")))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether a source states one server object id for both items, its word
+     * that they are one content (SYNC §4, §6).
+     */
+    private static boolean sameContent(
+            SQLiteDatabase db, String collection, String linkId, String other)
+            throws JSONException {
+        JSONObject ours = bindingsOf(db, collection, linkId);
+        JSONObject theirs = bindingsOf(db, collection, other);
+        for (java.util.Iterator<String> it = ours.keys(); it.hasNext(); ) {
+            String source = it.next();
+            String stated = ours.getJSONObject(source).optString("serverObjectId", null);
+            JSONObject their = theirs.optJSONObject(source);
+            if (stated != null && their != null
+                    && stated.equals(their.optString("serverObjectId", null))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a live member minted from {@code hint} held {@code object}
+     * before this batch ({@code list_minted_links}): a sharing an earlier
+     * fetch confirmed or a server stated, which a further copy leaves alone.
+     */
+    private boolean sharedBefore(SQLiteDatabase db, String collection, String hint, String object) {
+        Map<String, Object> values = PimdirSql.values("collection", collection);
+        values.put("links", List.of(hint));
+        List<String> minted = new ArrayList<>();
+        try (Cursor cursor = PimdirDb.query(db, PimdirSql.bind("LIST_MINTED_LINKS", values))) {
+            while (cursor.moveToNext()) {
+                minted.add(cursor.getString(0));
+            }
+        }
+        for (String key : minted) {
+            Map<String, Object> item = PimdirItems.key(collection, key);
+            if (!taken.containsKey(collection + "\n" + key)
+                    && one(db, "ITEM_LIVE_HELD", item) != null
+                    && object.equals(one(db, "ITEM_OBJECT", item))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The keys a minted key may be minted from, longest first, as io-pimdir
+     * reads them (STORAGE §9): for {@code dup:k#h}, every {@code k} a
+     * {@code #} ends, and those of {@code k#h} again when it is minted too.
+     */
+    static List<String> mintedFrom(String linkId) {
+        List<String> keys = new ArrayList<>();
+        String rest = linkId;
+        while (rest.startsWith("dup:")) {
+            String inner = rest.substring(4);
+            for (int at = inner.indexOf('#'); at >= 0; at = inner.indexOf('#', at + 1)) {
+                keys.add(inner.substring(0, at));
+            }
+            rest = inner;
+        }
+        keys.sort((a, b) -> Integer.compare(b.length(), a.length()));
+        return keys;
     }
 
     /**
@@ -1395,12 +1711,65 @@ public final class PimdirStorage {
             if (lost == null || lost.equals(item[2]) || !kept.add(lost)) {
                 continue;
             }
-            String key = keepOverruled(db, collection, linkId, handle, source, lost, item[3],
-                    item[4]);
+            Derived derived = derived(db, collection, lost);
+            String key = keepOverruled(db, collection, linkId, handle, source, lost,
+                    sortKeyOf(derived, item[3]), item[4]);
+            PimdirSummary.write(
+                    db, collection, key, derived == null ? null : derived.summary(), true);
             JSONObject effect = effect(engine, handle, "overruled");
             effect.put("linkId", key);
             effects.put(effect);
         }
+    }
+
+    /**
+     * Keeps {@code object}, a body an upsert of {@code handle} left the item
+     * not holding, as a retained item with the item's flags (SYNC §9,
+     * STORAGE §11, §11.1) and reports it overruled. Its summary is the one
+     * {@code summaryOf} holds, else {@code summary}, else the body's own,
+     * with the sort key the body gives (Annex A.2).
+     */
+    private void setAside(SQLiteDatabase db, String engine, String collection, String linkId,
+            String handle, String source, String object, String sortKey, String summaryOf,
+            JSONObject summary, JSONArray effects) throws JSONException {
+        if (summaryOf == null && summary == null) {
+            Derived derived = derived(db, collection, object);
+            summary = derived == null ? null : derived.summary();
+            sortKey = sortKeyOf(derived, sortKey);
+        }
+        String flags = one(db, "ITEM_FLAGS", PimdirItems.key(collection, linkId));
+        String key =
+                keepOverruled(db, collection, linkId, handle, source, object, sortKey, flags);
+        if (summaryOf != null) {
+            PimdirDb.exec(
+                    db,
+                    "COPY_SUMMARY",
+                    PimdirSql.values(
+                            "from_collection", collection,
+                            "from_link_id", summaryOf,
+                            "to_collection", collection,
+                            "to_link_id", key));
+        } else {
+            PimdirSummary.write(db, collection, key, summary, true);
+        }
+        effects.put(effect(engine, handle, "overruled").put("linkId", key));
+    }
+
+    /** What io-pimdir derives of a stored body, or null. */
+    private Derived derived(SQLiteDatabase db, String collection, String object) {
+        String kind = one(db, "LOAD_KIND", PimdirSql.values("collection", collection));
+        try {
+            byte[] body = kind == null ? null : blobs.get(object);
+            return body == null ? null : PimdirSql.derive(kind, body);
+        } catch (IOException unreadable) {
+            Log.w("pimalaya", "unreadable body " + object + ": " + unreadable.getMessage());
+            return null;
+        }
+    }
+
+    /** The sort key a body gives, else {@code fallback} (STORAGE §9.3). */
+    private static String sortKeyOf(Derived derived, String fallback) {
+        return derived == null || derived.sortKey().isEmpty() ? fallback : derived.sortKey();
     }
 
     /**
@@ -1424,6 +1793,7 @@ public final class PimdirStorage {
         kept.put("conflicted", 0);
         // NOTE: no system flag yet: writeFlags sets the bits with the rows.
         kept.put("marks", 0);
+        kept.put("keywords", "");
         PimdirDb.exec(db, "INSERT_ITEM", kept);
         PimdirItems.writeFlags(db, collection, key, PimdirItems.flagsFrom(flags));
         Map<String, Object> values = new HashMap<>();
@@ -1439,12 +1809,16 @@ public final class PimdirStorage {
     /**
      * What a write batch recorded beyond its ops (SYNC §9), the engine's
      * {@code Written} reply: the bodies kept as retained items and the handles
-     * whose upsert recorded a divergence on the item, from the {@code
-     * overruled} and {@code conflicted} effects {@link #applyWrites} answered.
+     * whose upsert recorded a divergence on the item, took the item over with
+     * its body or had it kept apart, from the {@code overruled}, {@code
+     * conflicted}, {@code adopted} and {@code refused} effects {@link
+     * #applyWrites} answered.
      */
     public static JSONObject written(JSONArray effects) throws JSONException {
         JSONArray overruled = new JSONArray();
         JSONArray conflicted = new JSONArray();
+        JSONArray adopted = new JSONArray();
+        JSONArray refused = new JSONArray();
         for (int index = 0; index < effects.length(); index++) {
             JSONObject effect = effects.getJSONObject(index);
             if ("overruled".equals(effect.optString("kind"))) {
@@ -1454,6 +1828,10 @@ public final class PimdirStorage {
                                 .put("linkId", effect.getString("linkId")));
             } else if ("conflicted".equals(effect.optString("kind"))) {
                 conflicted.put(effect.getString("handle"));
+            } else if ("adopted".equals(effect.optString("kind"))) {
+                adopted.put(effect.getString("handle"));
+            } else if ("refused".equals(effect.optString("kind"))) {
+                refused.put(effect.getString("handle"));
             }
         }
         JSONObject written = new JSONObject();
@@ -1462,6 +1840,12 @@ public final class PimdirStorage {
         }
         if (conflicted.length() > 0) {
             written.put("conflicted", conflicted);
+        }
+        if (adopted.length() > 0) {
+            written.put("adopted", adopted);
+        }
+        if (refused.length() > 0) {
+            written.put("refused", refused);
         }
         return written;
     }
@@ -1534,7 +1918,7 @@ public final class PimdirStorage {
             throws JSONException {
         String engineCollection = placement.getString("collection");
         String collection = collectionOf(engineCollection);
-        String source = sourceOf(engineCollection);
+        String source = sourceIn(engineCollection);
         String handle = placement.getString("handle");
         // NOTE: never file an unnamed handle as its own identity: that mints
         // an item the next fetch un-mints, two bindings on one handle. Use the
@@ -1602,6 +1986,16 @@ public final class PimdirStorage {
         String previousObject = held == null || held.isEmpty() ? null : held;
         String previousConflict = item == null ? null : item[2];
         String incoming = object;
+        JSONObject incomingSummary = summary;
+        String incomingSort = sortKey;
+
+        // NOTE: a retained row of a mutable kind revived by an upsert holding
+        // no body revives holding none, at meta, for the upgrade to fetch
+        // (STORAGE §11.1): its body, which the member's revision may have
+        // replaced, is set aside, never left as the item's, where it would
+        // read as a local edit pushed over a body nobody read.
+        boolean retained = item != null && "1".equals(item[5]);
+        String aside = !mail && retained && incoming == null ? previousObject : null;
 
         // NOTE: a message's body never changes under its link id, so an
         // upsert carrying none below the level the row holds is one the
@@ -1629,6 +2023,7 @@ public final class PimdirStorage {
         // body, recording the incoming one and standing conflicted, and the
         // upsert reported in Written.conflicted. A message is one identity,
         // one body, and never diverges.
+        JSONObject lost = null;
         boolean conflicted = item != null && "1".equals(item[1]);
         String conflictObject = previousConflict;
         String shared;
@@ -1637,8 +2032,12 @@ public final class PimdirStorage {
                     ? object
                     : exists ? sharedObjectOf(db, collection, linkId, source) : null;
         } else {
+            // NOTE: a retained row takes no part in the merge, the sync
+            // seeing live items only (STORAGE §11): one revived by a member
+            // carrying a body adopts it and releases the retained one.
             String key = engineCollection + "\n" + handle;
-            JSONObject merged = merge(db, collection, source, linkId, placement, item,
+            JSONObject merged = merge(db, collection, source, linkId, placement,
+                    retained ? null : item,
                     overruling != null && overruling.contains(key),
                     settling != null && settling.contains(key));
             object = merged.optString("object", null);
@@ -1651,6 +2050,23 @@ public final class PimdirStorage {
                 summary = null;
                 sortKey = "";
                 level = object == null ? 1 : Math.max(level, Integer.parseInt(item[3]));
+            }
+            // NOTE: a fill adopting the diverging body nobody summarized
+            // takes the summary and sort key that body gives (Annex A.2).
+            if (merged.optBoolean("unsummarized") && object != null) {
+                Derived derived = derived(db, collection, object);
+                if (derived != null) {
+                    summary = derived.summary();
+                    sortKey = derived.sortKey();
+                }
+            }
+            lost = merged.optJSONObject("lost");
+            // NOTE: a policy taking the incoming body over the item's is a
+            // pull, one keeping the item's apart from it none (SYNC §9).
+            if (lost != null && "shared".equals(lost.optString("side"))) {
+                effects.put(effect(engineCollection, handle, "adopted"));
+            } else if (lost != null && "incoming".equals(lost.optString("side"))) {
+                effects.put(effect(engineCollection, handle, "refused"));
             }
             if (merged.optBoolean("diverged")) {
                 effects.put(effect(engineCollection, handle, "conflicted"));
@@ -1675,6 +2091,7 @@ public final class PimdirStorage {
             row.put("conflicted", 0);
             // NOTE: no system flag yet: writeFlags sets the bits with the rows.
             row.put("marks", 0);
+            row.put("keywords", "");
             PimdirDb.exec(db, "INSERT_ITEM", row);
         } else {
             // NOTE: a write not restating the key keeps it (SPEC.md §9.3); the
@@ -1696,6 +2113,22 @@ public final class PimdirStorage {
             adjustRefcount(db, previousConflict, conflictObject);
         }
 
+        // NOTE: a body set aside or a policy did not adopt is kept as a
+        // retained item (SYNC §9, STORAGE §11), before the item's summary
+        // is written over the one it may take along.
+        if (aside != null) {
+            setAside(db, engineCollection, collection, linkId, handle, source, aside,
+                    item[4], linkId, null, effects);
+        } else if (lost != null) {
+            String side = lost.getString("side");
+            setAside(db, engineCollection, collection, linkId, handle, source,
+                    lost.getString("object"),
+                    "incoming".equals(side) ? incomingSort : item[4],
+                    "shared".equals(side) ? linkId : null,
+                    "incoming".equals(side) ? incomingSummary : null,
+                    effects);
+        }
+
         // NOTE: a write without summary keeps the stored row (flag pushes,
         // pulled deletions). A message created from another (a copy, a move's
         // target) takes that one's stored summary.
@@ -1711,6 +2144,13 @@ public final class PimdirStorage {
         writeBinding(db, collection, source, linkId, handle, placement, superseded, !exists, kept,
                 shared);
         adjustRefcount(db, previousObject, object);
+        if (mail) {
+            written.add(collection + "\n" + linkId);
+            if (linkId.startsWith("dup:") && object != null && !tombstone
+                    && !sameObject(previousObject, object)) {
+                taken.put(collection + "\n" + linkId, object);
+            }
+        }
 
         if (!exists) {
             fresh.add(collection + "\n" + linkId);
@@ -1784,6 +2224,11 @@ public final class PimdirStorage {
         row.put("conflict_revision", conflictRevision);
         row.put("conflict_object", conflictObject);
         row.put("shared_object", shared);
+        row.put(
+                "server_object_id",
+                placement.isNull("serverObjectId")
+                        ? null
+                        : placement.optString("serverObjectId", null));
         PimdirDb.exec(db, "WRITE_BINDING", row);
         PimdirItems.writeBaseFlags(db, collection, linkId, source, baseFlags);
         adjustRefcount(db, previousBase, baseObject);
@@ -1802,7 +2247,7 @@ public final class PimdirStorage {
             SQLiteDatabase db, String engineCollection, String handle, boolean deleted)
             throws JSONException {
         String collection = collectionOf(engineCollection);
-        String source = sourceOf(engineCollection);
+        String source = sourceIn(engineCollection);
 
         String linkId = linkOf(db, collection, source, handle);
         if (linkId == null) {
@@ -1913,6 +2358,52 @@ public final class PimdirStorage {
     }
 
     /**
+     * Lands a relocation's destination create on the handle the relocation
+     * stated (pimdir SYNC §4), as io-pimdir's write applies {@code
+     * LandPlacement}: a source binding {@code landed} in the collection
+     * already records the create delivered; otherwise the binding under the
+     * provisional handle moves to {@code landed}, based on the flags the
+     * relocated member carries, the item's body and the outcome's revision
+     * ({@code land_binding}), its pins moving with it.
+     */
+    private void land(SQLiteDatabase db, JSONObject op) throws JSONException {
+        String engine = op.getString("collection");
+        String collection = collectionOf(engine);
+        String source = sourceOf(engine);
+        String handle = op.getString("handle");
+        String landed = op.getString("landed");
+        if (linkOf(db, collection, source, landed) != null) {
+            deliver(db, op);
+            return;
+        }
+        String linkId = linkOf(db, collection, source, handle);
+        if (linkId == null) {
+            return;
+        }
+        String object = one(db, "ITEM_OBJECT", PimdirItems.key(collection, linkId));
+        String base = baseObjectOf(db, collection, linkId, source);
+        String shared = sharedObjectOf(db, collection, linkId, source);
+        Map<String, Object> values = source(collection, source);
+        values.put("handle", handle);
+        values.put("landed", landed);
+        values.put("revision", op.has("revision") ? op.getString("revision") : null);
+        List<String> flags = op.optJSONArray("flags") == null
+                ? null
+                : stringsOf(op.getJSONArray("flags"));
+        PimdirSql.FlagColumns columns = PimdirSql.flags(flags == null ? List.of() : flags);
+        values.put("base_flags_known", flags == null ? 0 : 1);
+        values.put("marks", columns.marks());
+        values.put("keywords", columns.keywords());
+        if (PimdirDb.exec(db, "LAND_BINDING", values) == 0) {
+            return;
+        }
+        adjustRefcount(db, base, object);
+        if (object != null) {
+            adjustRefcount(db, shared, object);
+        }
+    }
+
+    /**
      * Records or clears the refusal on one binding (pimdir SYNC §4, §5), by
      * the canonical {@code refuse_binding} and {@code clear_refusal}; a
      * handle nothing binds records nothing. The reason arrives scrubbed of
@@ -2003,9 +2494,24 @@ public final class PimdirStorage {
             if (!cursor.isNull(4)) {
                 row.put("etag", cursor.getString(4));
             }
-            row.put("vcard", bodyOf(cursor.isNull(0) ? null : cursor.getString(0)));
+            String object = cursor.isNull(0) ? null : cursor.getString(0);
+            row.put("vcard", bodyOf(object));
+            // NOTE: a body stored as served that is not UTF-8 (a Latin-1 vCard
+            // 2.1) reads as text with U+FFFD: pushing that text would write
+            // the replacement characters to the server.
+            if (object != null) {
+                row.put("object", object);
+                if (!wellFormed(object)) {
+                    row.put("lossy", true);
+                }
+            }
             if (!cursor.isNull(3)) {
-                row.put("baseVcard", bodyOf(cursor.getString(3)));
+                String base = cursor.getString(3);
+                row.put("baseVcard", bodyOf(base));
+                row.put("baseObject", base);
+                if (!wellFormed(base)) {
+                    row.put("baseLossy", true);
+                }
             }
             row.put("deleted", cursor.getInt(1) == 1);
             return row;
@@ -2178,8 +2684,20 @@ public final class PimdirStorage {
                 if (!cursor.isNull(4)) {
                     conflict.put("etag", cursor.getString(4));
                 }
-                conflict.put("vcard", bodyOf(cursor.isNull(1) ? null : cursor.getString(1)));
-                if (!cursor.isNull(3)) {
+                String object = cursor.isNull(1) ? null : cursor.getString(1);
+                String diverging = cursor.getString(6);
+                conflict.put("vcard", bodyOf(object));
+                // NOTE: a resolution naming the item's diverging body settles
+                // the item's conflict too (SYNC §7), so its merge reads that
+                // conflict's ancestor. The binding's base may be that very
+                // body, a pull of it having met the item's conflict, and
+                // merged over it the body would read as no change and go.
+                boolean itemToo =
+                        cursor.getInt(7) == 1 && diverging.equals(cursor.getString(8));
+                if (itemToo && object != null) {
+                    conflict.put("baseVcard",
+                            ancestorOf(db, collection, linkId, object, diverging));
+                } else if (!cursor.isNull(3)) {
                     conflict.put("baseVcard", bodyOf(cursor.getString(3)));
                 }
                 if (!cursor.isNull(5)) {
@@ -2397,7 +2915,7 @@ public final class PimdirStorage {
             throws JSONException {
         Map<String, Object> values = new HashMap<>();
         values.put("collection", collectionOf(engineCollection));
-        values.put("source", sourceOf(engineCollection));
+        values.put("source", sourceIn(engineCollection));
         values.put("link_id", linkId);
         PimdirSql.Bound bound = PimdirSql.bind("DESTINATION_FOR_LINK", values);
 
@@ -2418,20 +2936,62 @@ public final class PimdirStorage {
      * holding a binding or a checkpoint there ({@code collection_sources}).
      */
     public boolean syncsTarget(String engineCollection, String engineTarget) {
-        Map<String, Object> values = new HashMap<>();
-        values.put("collection", collectionOf(engineTarget));
-        PimdirSql.Bound bound = PimdirSql.bind("COLLECTION_SOURCES", values);
+        return sourcesOf(store.getReadableDatabase(), collectionOf(engineTarget))
+                .contains(sourceOf(engineCollection));
+    }
 
-        String source = sourceOf(engineCollection);
-        SQLiteDatabase db = store.getReadableDatabase();
+    /**
+     * Whether any source syncs {@code engineTarget}: a copy or a move into
+     * a collection none syncs is refused ({@code target-unsynced}, SYNC §7).
+     */
+    public boolean targetSynced(String engineTarget) {
+        return !sourcesOf(store.getReadableDatabase(), collectionOf(engineTarget)).isEmpty();
+    }
+
+    /**
+     * Has this thread's copy or move from {@code engineCollection} into
+     * {@code engineTarget} stage its create under the source syncing the
+     * target, as io-pimdir's runner does (SYNC §7, STORAGE §15.2): while the
+     * source of {@code engineCollection} does not, the target is loaded and
+     * written as the first source {@code collection_sources} names, until
+     * {@link #unstage}.
+     */
+    public void stageInto(String engineCollection, String engineTarget) {
+        List<String> sources = sourcesOf(store.getReadableDatabase(), collectionOf(engineTarget));
+        if (sources.isEmpty() || sources.contains(sourceOf(engineCollection))) {
+            staging.remove();
+        } else {
+            staging.set(new String[] {engineTarget, sources.get(0)});
+        }
+    }
+
+    /** Ends what {@link #stageInto} began on this thread. */
+    public void unstage() {
+        staging.remove();
+    }
+
+    /** The source a load or a write of {@code engineCollection} runs as. */
+    private String sourceIn(String engineCollection) {
+        String[] staged = staging.get();
+        return staged != null && staged[0].equals(engineCollection)
+                ? staged[1]
+                : sourceOf(engineCollection);
+    }
+
+    /**
+     * The sources syncing {@code collection}, holding a binding or a
+     * checkpoint there ({@code collection_sources}).
+     */
+    private List<String> sourcesOf(SQLiteDatabase db, String collection) {
+        List<String> sources = new ArrayList<>();
+        PimdirSql.Bound bound =
+                PimdirSql.bind("COLLECTION_SOURCES", PimdirSql.values("collection", collection));
         try (Cursor cursor = db.rawQuery(bound.sql, stringsOf(bound.args))) {
             while (cursor.moveToNext()) {
-                if (source.equals(cursor.getString(0))) {
-                    return true;
-                }
+                sources.add(cursor.getString(0));
             }
-            return false;
         }
+        return sources;
     }
 
     /**
@@ -2710,6 +3270,42 @@ public final class PimdirStorage {
         }
     }
 
+    /**
+     * The bytes of the body {@code hash} names, as base64, the way a body
+     * that is not UTF-8 crosses to the engine; null when it is not stored.
+     */
+    public String base64Of(String hash) throws JSONException {
+        try {
+            byte[] body = blobs.get(hash);
+            return body == null ? null : java.util.Base64.getEncoder().encodeToString(body);
+        } catch (IOException error) {
+            throw new JSONException("Could not read the body " + hash + ": " + error.getMessage());
+        }
+    }
+
+    /**
+     * Whether the body {@code hash} names is well-formed UTF-8, read as text
+     * without loss; true for one not stored, which reads as empty.
+     */
+    public boolean wellFormed(String hash) throws JSONException {
+        try {
+            byte[] body = blobs.get(hash);
+            if (body == null) {
+                return true;
+            }
+            StandardCharsets.UTF_8
+                    .newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(body));
+            return true;
+        } catch (java.nio.charset.CharacterCodingException malformed) {
+            return false;
+        } catch (IOException error) {
+            throw new JSONException("Could not read the body " + hash + ": " + error.getMessage());
+        }
+    }
+
     /** The body one source last agreed on, null when it agreed on none. */
     private String baseObjectOf(
             SQLiteDatabase db, String collection, String linkId, String source) {
@@ -2717,8 +3313,9 @@ public final class PimdirStorage {
     }
 
     /**
-     * One item's body (empty for none), conflict flag, diverging body and
-     * level, in that order; null when the collection holds no such item.
+     * One item's body (empty for none), conflict flag, diverging body, level,
+     * sort key and whether it is retained, in that order; null when the
+     * collection holds no such item.
      */
     private static String[] heldItem(SQLiteDatabase db, String collection, String linkId) {
         try (Cursor cursor =
@@ -2730,7 +3327,9 @@ public final class PimdirStorage {
                 cursor.getString(0),
                 cursor.getString(1),
                 cursor.isNull(2) ? null : cursor.getString(2),
-                cursor.getString(3)
+                cursor.getString(3),
+                cursor.getString(4),
+                cursor.getString(5)
             };
         }
     }
@@ -2767,6 +3366,7 @@ public final class PimdirStorage {
                 putText(binding, "conflictRevision", cursor, 6);
                 putText(binding, "conflictObject", cursor, 7);
                 putText(binding, "sharedObject", cursor, 8);
+                putText(binding, "serverObjectId", cursor, 9);
                 bindings.put(cursor.getString(0), binding);
             }
         }
@@ -2891,6 +3491,20 @@ public final class PimdirStorage {
     private Set<String> retired;
 
     /**
+     * The mail keys the upserts of the write batch wrote, by stored
+     * collection and link id. Null outside a batch.
+     */
+    private Set<String> written;
+
+    /**
+     * The bodies minted mail keys took in the write batch, by stored
+     * collection and link id: each one the member under the bare key may
+     * share, released from it ({@link #releaseShared}). Null outside a
+     * batch.
+     */
+    private Map<String, String> taken;
+
+    /**
      * The first column of a read's first row, null for none or NULL.
      *
      * <p>Compiled, not a cursor (a mail page runs several per message);
@@ -2968,6 +3582,28 @@ public final class PimdirStorage {
             strings.add(values.getString(index));
         }
         return strings;
+    }
+
+    /**
+     * Whether a load row's item holds a body another source folded in since
+     * its binding last agreed with it ({@code PimdirHub::folded}, SYNC §9):
+     * bound with a base, the item holding a body other than the binding's
+     * {@code shared_object}, or its base's until it folded once. A message
+     * is left out: its body is no content to propagate (SYNC §3 rule 4), and
+     * the one a reader stored would name every opened message.
+     */
+    private static boolean folded(Cursor cursor) {
+        if (!mutable(cursor.getString(15))
+                || cursor.isNull(5)
+                || !hasBase(cursor)
+                || cursor.isNull(2)) {
+            return false;
+        }
+        String agreed = cursor.isNull(27) ? null : cursor.getString(27);
+        if (agreed == null && !cursor.isNull(7)) {
+            agreed = cursor.getString(7);
+        }
+        return !cursor.getString(2).equals(agreed);
     }
 
     /**

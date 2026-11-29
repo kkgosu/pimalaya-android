@@ -24,7 +24,7 @@ use io_pimdir::{
     change::{PimdirChangeKey, PimdirWriteOp},
     collection::{PimdirCheckpoint, PimdirCoverage, PimdirCursor, PimdirRound, PimdirScope},
     coroutine::*,
-    load::{PimdirLoadSelection, PimdirLoaded, PimdirRefusal},
+    load::{PimdirBindingRefusal, PimdirLoadSelection, PimdirLoaded},
     mutate::{PimdirMutate, PimdirMutation},
     object::{PimdirHash, PimdirHeldObject},
     placement::{PimdirHandle, PimdirLinkId, PimdirPlacement},
@@ -32,7 +32,7 @@ use io_pimdir::{
         PimdirEnumerate, PimdirFetchedBody, PimdirFetchedItem, PimdirListing, PimdirPushOutcome,
         PimdirPushResult, PimdirTier,
     },
-    summary::{PimdirSummary, mail::PimdirMailSummary},
+    summary::PimdirSummary,
     sync::{PimdirPushRights, PimdirSync, PimdirSyncOptions},
     upgrade::{PimdirUpgrade, PimdirUpgradeOptions},
 };
@@ -88,6 +88,9 @@ pub struct OfflineSync<'a> {
 pub struct Driver<H> {
     host: H,
     dated: Dated,
+    /// The collection the run last loaded, which a lookup names so the
+    /// store reads the holders' server object ids of its source (SYNC §6).
+    loaded: Option<String>,
 }
 
 impl OfflineSync<'_> {
@@ -164,13 +167,20 @@ pub fn upgrading(collection: &str, handles: Vec<String>, content: bool) -> Pimdi
 }
 
 /// The mutation coroutine of a mutation's wire JSON on `collection`.
+///
+/// A copy or a move into a target its source does not sync is staged by
+/// the Java owner under the source syncing it, with no origin, and one
+/// into a target no source syncs is refused (`target-unsynced`, SYNC §7).
 pub fn mutating(collection: &str, mutation: &str) -> Result<PimdirMutate, String> {
     let mutation: MutationJson =
         from_str(mutation).map_err(|err| format!("Invalid mutation: {err}"))?;
     let syncs_target = mutation.syncs_target();
+    let target_synced = mutation.target_synced();
     let mutation = PimdirMutation::try_from(mutation)?;
 
-    Ok(PimdirMutate::new(collection, mutation).syncs_target(syncs_target))
+    Ok(PimdirMutate::new(collection, mutation)
+        .syncs_target(syncs_target)
+        .target_synced(target_synced))
 }
 
 /// The options every sync of the app runs under, `content` whether it
@@ -186,32 +196,26 @@ fn sync_options(content: bool) -> PimdirSyncOptions {
     }
 }
 
-/// Partial summaries a load made up, by collection and handle or link id.
+/// The summaries a load carried, by collection and handle or link id.
 ///
-/// A load carries a mail placement's `Date`, `Subject` and sender alone,
-/// all the engine reads: the date for a round's scope (SYNC §5), the three
-/// to tell a listed member reusing a `Message-ID` from the pending create
-/// it would land (SYNC §6). A write handing one back unchanged, under its
-/// handle, link id or origin, goes out with none to keep the stored row.
+/// A load carries a mail placement's `Date`, `Subject` and sender and what
+/// its body told alone, all the engine reads: the date for a round's scope
+/// (SYNC §5), the three to tell a listed member reusing a `Message-ID` from
+/// the pending create it would land, the rest kept over a listing (SYNC
+/// §6); and a file's summary whole. A write handing one back unchanged,
+/// under its handle, link id or origin, goes out with none to keep the
+/// stored row.
 #[derive(Default)]
 struct Dated(BTreeMap<(String, String), PimdirSummary>);
 
 impl Dated {
-    /// Records the partial summaries a load reply carried.
+    /// Records the summaries a load reply carried.
     fn record(&mut self, arg: &PimdirArg) {
         let PimdirArg::Load(loaded) = arg else {
             return;
         };
         for placement in &loaded.placements {
-            if let Some(summary @ PimdirSummary::Mail(mail)) = &placement.summary
-                && *mail
-                    == (PimdirMailSummary {
-                        date: mail.date.clone(),
-                        subject: mail.subject.clone(),
-                        sender: mail.sender.clone(),
-                        ..Default::default()
-                    })
-            {
+            if let Some(summary) = &placement.summary {
                 let collection = placement.collection.as_str().to_string();
                 if let Some(link) = &placement.link_id {
                     let key = (collection.clone(), link_key(link.as_str()));
@@ -223,7 +227,7 @@ impl Dated {
         }
     }
 
-    /// The yield with every partial summary it would write back taken out.
+    /// The yield with every loaded summary it would write back taken out.
     fn strip(&self, yielded: PimdirYield) -> PimdirYield {
         let PimdirYield::WantsWrite(ops) = yielded else {
             return yielded;
@@ -241,7 +245,9 @@ impl Dated {
                     if let Some(link) = &placement.link_id {
                         keys.push((collection, link_key(link.as_str())));
                     }
-                    if let Some(origin) = &placement.origin {
+                    if let Some(origin) = &placement.origin
+                        && matches!(placement.summary, Some(PimdirSummary::Mail(_)))
+                    {
                         keys.push((
                             origin.collection.as_str().to_string(),
                             origin.handle.as_str().to_string(),
@@ -274,6 +280,7 @@ impl<H: Host> Driver<H> {
         Self {
             host,
             dated: Dated::default(),
+            loaded: None,
         }
     }
 
@@ -299,7 +306,12 @@ impl<H: Host> Driver<H> {
                 PimdirCoroutineState::Complete(returned) => return Ok(returned),
                 PimdirCoroutineState::Yielded(yielded) => {
                     let yielded = self.dated.strip(yielded);
-                    let reply = self.host.serve(&yield_json(&yielded))?;
+                    if let PimdirYield::WantsLoad { collection, .. } = &yielded {
+                        self.loaded = Some(collection.as_str().into());
+                    }
+                    let reply = self
+                        .host
+                        .serve(&yield_json(&yielded, self.loaded.as_deref()))?;
                     let parsed = parse_arg(&yielded, &reply)?;
                     self.dated.record(&parsed);
                     arg = Some(parsed);
@@ -309,8 +321,9 @@ impl<H: Host> Driver<H> {
     }
 }
 
-/// Serializes one engine yield to its JSON envelope.
-fn yield_json(yielded: &PimdirYield) -> String {
+/// Serializes one engine yield to its JSON envelope, a lookup naming
+/// `loaded`, the collection the run last loaded.
+fn yield_json(yielded: &PimdirYield, loaded: Option<&str>) -> String {
     let envelope = match yielded {
         PimdirYield::WantsLoad {
             collection,
@@ -323,6 +336,7 @@ fn yield_json(yielded: &PimdirYield) -> String {
             hashes: hashes.iter().map(PimdirHash::as_str).collect(),
         },
         PimdirYield::WantsLookupObject(links) => YieldJson::Lookup {
+            collection: loaded,
             links: links.iter().map(PimdirLinkId::as_str).collect(),
         },
         PimdirYield::WantsWrite(ops) => YieldJson::Write {
@@ -423,11 +437,12 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
                     })
                     .collect(),
                 offered: loaded.offered.into_iter().map(PimdirHandle).collect(),
+                folded: loaded.folded.into_iter().map(PimdirHandle).collect(),
                 refused: loaded
                     .refused
                     .into_iter()
                     .map(|refusal| {
-                        let held = PimdirRefusal {
+                        let held = PimdirBindingRefusal {
                             key: PimdirChangeKey(refusal.key),
                             reason: refusal.reason,
                         };
@@ -457,6 +472,8 @@ fn parse_arg(yielded: &PimdirYield, reply: &str) -> Result<PimdirArg, BridgeErro
                     .into_iter()
                     .map(|kept| (PimdirHandle(kept.handle), PimdirLinkId(kept.link_id)))
                     .collect(),
+                adopted: written.adopted.into_iter().map(PimdirHandle).collect(),
+                refused: written.refused.into_iter().map(PimdirHandle).collect(),
             })
         }
         PimdirYield::WantsVerify(_) => {
@@ -655,7 +672,8 @@ pub(crate) mod tests {
             panic!(
                 "no io-pimdir {version} spec with its vectors under {}: the \
                  published crate leaves them out, point \
-                 PIMALAYA_IO_PIMDIR_SPEC at a checkout's spec/",
+                 PIMALAYA_IO_PIMDIR_SPEC at a checkout's spec/ (the devshell \
+                 sets it from flake.nix's ioPimdirVersion)",
                 root.display()
             )
         })
@@ -672,23 +690,27 @@ pub(crate) mod tests {
             collection: PimdirCollectionId::from("acct/INBOX"),
             selection,
         };
-        let narrowed: Value =
-            serde_json::from_str(&yield_json(&load(PimdirLoadSelection::LastPage {
+        let narrowed: Value = serde_json::from_str(&yield_json(
+            &load(PimdirLoadSelection::LastPage {
                 narrowed: true,
                 enumerated: Some(vec![PimdirHandle("7".into())]),
-            })))
-            .unwrap();
+            }),
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             narrowed["selection"],
             serde_json::json!({"kind": "lastPage", "narrowed": true, "enumerated": ["7"]})
         );
 
-        let whole: Value =
-            serde_json::from_str(&yield_json(&load(PimdirLoadSelection::LastPage {
+        let whole: Value = serde_json::from_str(&yield_json(
+            &load(PimdirLoadSelection::LastPage {
                 narrowed: false,
                 enumerated: None,
-            })))
-            .unwrap();
+            }),
+            None,
+        ))
+        .unwrap();
         assert_eq!(
             whole["selection"],
             serde_json::json!({"kind": "lastPage", "narrowed": false}),
@@ -702,7 +724,7 @@ pub(crate) mod tests {
     #[test]
     fn verify_and_write_replies_reach_the_engine() {
         let verify = PimdirYield::WantsVerify(vec![PimdirHash("a".into()), PimdirHash("b".into())]);
-        let envelope: Value = serde_json::from_str(&yield_json(&verify)).unwrap();
+        let envelope: Value = serde_json::from_str(&yield_json(&verify, None)).unwrap();
         assert_eq!(envelope["op"], "verify");
         assert_eq!(envelope["hashes"], serde_json::json!(["a", "b"]));
         let PimdirArg::Verified(verified) = parse_arg(&verify, r#"{"verified": ["b"]}"#).unwrap()
@@ -839,9 +861,9 @@ pub(crate) mod tests {
             "subject": "Hi", "sender": "jane@example.com"}]}"#;
         let listed = r#"{"items": [{"handle": "900", "linkId": "m1@example.com",
             "flags": ["\\Seen"], "sortKey": "2026-10-08T09:00:00Z",
-            "summary": {"mail": {"message_id": "m1@example.com", "subject": "Hi",
+            "summary": {"component": "mail", "uid": "m1@example.com", "title": "Hi",
             "sender": "jane@example.com", "date": "2026-10-08T09:00:00Z",
-            "in_reply_to": [], "addresses": []}}}], "complete": false}"#;
+            "values": []}}], "complete": false}"#;
         let mut pushed = Vec::new();
         let mut written = Vec::new();
         let mut arg = None;
@@ -854,7 +876,7 @@ pub(crate) mod tests {
                     break;
                 }
             };
-            let envelope: Value = serde_json::from_str(&yield_json(&yielded)).unwrap();
+            let envelope: Value = serde_json::from_str(&yield_json(&yielded, None)).unwrap();
             let reply = match envelope["op"].as_str().unwrap() {
                 "load" => loaded.to_string(),
                 "enumerate" => listed.to_string(),
@@ -907,7 +929,7 @@ pub(crate) mod tests {
                     break;
                 }
             };
-            let envelope: Value = serde_json::from_str(&yield_json(&yielded)).unwrap();
+            let envelope: Value = serde_json::from_str(&yield_json(&yielded, None)).unwrap();
             let reply = match envelope["op"].as_str().unwrap() {
                 "load" => loaded.to_string(),
                 "enumerate" => r#"{"items": [], "complete": true}"#.to_string(),
@@ -958,7 +980,7 @@ pub(crate) mod tests {
                     PimdirCoroutineState::Yielded(yielded) => yielded,
                     PimdirCoroutineState::Complete(done) => break done.unwrap(),
                 };
-                let envelope: Value = serde_json::from_str(&yield_json(&yielded)).unwrap();
+                let envelope: Value = serde_json::from_str(&yield_json(&yielded, None)).unwrap();
                 let reply = match envelope["op"].as_str().unwrap() {
                     "load" => loaded.clone(),
                     "enumerate" => r#"{"items": [], "complete": true}"#.to_string(),
@@ -1021,7 +1043,7 @@ pub(crate) mod tests {
         let loaded = parse_arg(&load, &reply.to_string()).unwrap();
         match mutate.resume(Some(loaded)) {
             PimdirCoroutineState::Yielded(yielded) => {
-                let envelope: Value = from_str(&yield_json(&yielded)).unwrap();
+                let envelope: Value = from_str(&yield_json(&yielded, None)).unwrap();
                 Ok(envelope["writes"]
                     .as_array()
                     .unwrap()

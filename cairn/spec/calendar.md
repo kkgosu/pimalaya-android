@@ -10,7 +10,7 @@ A calendar is a collection of kind `text/calendar` and an entry is one item in i
 
 Four backends answer: a CalDAV context root, the draft-ietf-jmap-calendars verbs behind the `jmap://` marker, Microsoft Graph behind the `msgraph://` one, or the Google Calendar API behind `google://`. The JMAP, Graph and Google payloads are converted at the client boundary, JSCalendar by ical-rs and Graph and Google events by io-msgraph and io-gcal, so the store keeps one shape.
 
-Every calendar runs io-pimdir's sync, and asks what changed. The enumerate is an RFC 6578 `sync-collection` REPORT from the cursor the last pass stored, answering resource names and ETags; the fetch is a `calendar-multiget` (RFC 4791 section 7.9) of the entries the merge asked about. A quiet calendar costs one report and no body. A reconcile is followed by an upgrade, which is not optional: a sync that finds the remote content changed drops the body on purpose, and the index expands an entry, as the agenda opens one, from its body.
+Every calendar runs io-pimdir's sync, and asks what changed. The default CalDAV enumerate is an RFC 6578 `sync-collection` REPORT from the cursor the last pass stored, answering resource names and ETags; the fetch is a `calendar-multiget` (RFC 4791 section 7.9) of the entries the merge asked about. A quiet calendar using collection sync costs one report and no body. A reconcile is followed by an upgrade, which is not optional: a sync that finds the remote content changed drops the body on purpose, and the index expands an entry, as the agenda opens one, from its body.
 
 Graph and Google have no multiget: a Graph pass reads the entries it names by `$batch`, 20 requests to a call, and a Google pass takes them from the complete listing it made anyway, as a JMAP one does. An account's calendars run side by side, each on its own connection, the store keeping one writer.
 
@@ -20,7 +20,23 @@ A JMAP calendar has no incremental read: draft-ietf-jmap-calendars would answer 
 
 The entry page is the reading screen and the form at once, the way a contact's is. It edits the stored component rather than the occurrence that was tapped, an override with its own `RECURRENCE-ID` being what changing one date of a series means and not being written yet.
 
-Every write is CalDAV or Graph: a JMAP calendar takes `CalendarEvent/set` in JSCalendar, which is the conversion the read path does in the other direction and is not written yet, so it refuses rather than silently doing nothing.
+Every backend takes writes: CalDAV by `PUT` and `DELETE`, Graph and the Google Calendar API through io-msgraph and io-gcal, and a JMAP calendar through `CalendarEvent/set` in JSCalendar 2.0, the conversion the read path does in the other direction (io-jmap's, the entry a top-level object carrying `version: "2.0"`, as Fastmail requires, and no `method`). A JMAP edit SHALL patch only the members that differ between the staged entry and the server copy converted the same way, sent with `ifInState` set to the state the read answered.
+
+### Requirement: CalDAV enumeration respects collection capabilities
+
+Before a token-less CalDAV enumeration, the bridge SHALL query the target collection's supported-report-set. A successfully identified calendar that does not advertise sync-collection SHALL be enumerated with io-webdav's existing PROPFIND Depth 1 fallback, returning a complete snapshot without a cursor. Following passes SHALL reconcile that snapshot normally. A provider advertising sync-collection SHALL keep the REPORT path, and existing incremental cursors SHALL keep their current handling. HTTP 404 from capabilities, enumeration or multiget SHALL remain an error, never an empty successful listing or an unconditional fallback trigger.
+
+#### Scenario: Two Mail.ru-style calendars without collection sync
+
+- GIVEN two existing calendars that do not advertise sync-collection
+- WHEN each is synchronized initially and again without a cursor
+- THEN each returns its own complete member list through PROPFIND, and event bodies remain fetched through calendar-multiget.
+
+#### Scenario: A real missing collection or failed multiget
+
+- GIVEN capabilities, enumeration or calendar-multiget returns HTTP 404
+- WHEN the bridge receives that failure
+- THEN synchronization fails with that error and does not treat the calendar as empty.
 
 ### Requirement: A pass puts back the bodies it dropped
 A calendar pass SHALL raise every placement its reconcile left below full back to its body, by reading the entries the merge named. An entry SHALL NOT leave the agenda because the server changed it.
@@ -87,7 +103,7 @@ The app SHALL stage an edit against the ETag the entry was read at, and the agen
 - THEN the server refuses on the precondition and the edit stays staged
 
 ### Requirement: A calendar entry can be deleted
-The app SHALL stage a calendar entry's deletion, after asking, and the entry SHALL leave the agenda at once. The next sync SHALL delete it guarded by the ETag it was read at; a delete the server refuses SHALL leave the removal staged for the sync that follows. A delete finding the entry already gone SHALL count as done: a 404, or a 412 when the server, read back, holds no entry of that name (an `If-Match` on an object gone being false, RFC 9110 section 13.1.1).
+The app SHALL stage a calendar entry's deletion, after asking, and the entry SHALL leave the agenda at once. The next sync SHALL delete it guarded by the ETag it was read at; a delete the server refuses SHALL leave the removal staged for the sync that follows. A delete finding the entry already gone SHALL count as done: a 404, or a 412 when the server, read back, holds no entry of that name (an `If-Match` on an object gone being false, RFC 9110 section 13.1.1). On Google and Graph the bridge SHALL settle it itself, whatever the revision: an entry read or answered 404 or 410, or read back as a cancelled master (Google's tombstone), is deleted already, and nothing is sent.
 
 #### Scenario: Deleting an entry
 - GIVEN an entry open on its page
@@ -108,6 +124,11 @@ The app SHALL stage a calendar entry's deletion, after asking, and the entry SHA
 - GIVEN a new entry that has not been saved
 - WHEN it is deleted
 - THEN the page closes and nothing is ever sent
+
+#### Scenario: A Google entry already cancelled
+- GIVEN an entry deleted on the phone that Google holds as a cancelled master, its ETag moved by the cancellation
+- WHEN the sync pushes the delete
+- THEN Google is asked nothing more, and the removal is done
 
 ### Requirement: A Microsoft calendar runs over Graph
 A calendar connection behind the `msgraph://` marker SHALL list the user's calendars and read their events as iCalendar, a series with its exceptions as one entry. Every pass SHALL list the calendar in full. The entries a pass reads SHALL be read 20 requests to a `$batch`, the events and then each series' instances, a request the batch could not serve being sent again on its own; an event Graph no longer holds when it is read SHALL be left out. A write SHALL be refused when the event's revision moved since the edit was staged, and a created event SHALL be filed under the id Graph gave it.
@@ -198,12 +219,25 @@ A calendar pass SHALL log, page by page, how many entries a listing named and th
 - THEN the log names how many ran on how many connections, the wall time and the network time summed
 
 ### Requirement: Expansion is bounded whatever the rule
-An expansion SHALL walk at most 200 000 occurrences of a series, placed or not, and stop after 2 s for the whole object; a this-and-following split SHALL count at most 200 000 occurrences of a `COUNT`. A Graph series SHALL be read for exceptions within five years either side of today, bounded or not.
+An expansion SHALL walk at most 200 000 occurrences of a series, placed or not, and stop after 2 s for the whole object; a this-and-following split SHALL count at most 200 000 occurrences of a `COUNT`. A Graph series SHALL be read for exceptions within five years either side of today, bounded or not, in windows of at most five years each (Graph answers 400 past that), and a series that ended more than five years ago SHALL read none: a 1604 birthday (Outlook's yearless year) or a 1601-to-9000 invitation would otherwise cost thousands of requests. An exception or a cancelled occurrence dated outside that window SHALL NOT be read: the entry shows the rule's occurrence there. The bound is kept as decided by the owner on 2026-11-18.
 
 #### Scenario: A secondly series from 1970
 - GIVEN an event `RRULE:FREQ=SECONDLY` starting in 1970
 - WHEN the agenda shows January 2026
 - THEN it answers within the bound, placing nothing
+
+#### Scenario: A Graph exception seven years ahead
+- GIVEN a Graph weekly series with no end, one occurrence seven years ahead moved by an hour
+- WHEN the calendar is synced
+- THEN its exceptions are read from five years back to five years ahead, and the occurrence seven years ahead shows at the rule's time
+
+### Requirement: A phone edit read is stamped at its listed revision
+An event a calendar app edited SHALL list at `dirty:` and its rows' fingerprint, and the read bringing it into the store, or putting the store's body back over an edit refused, SHALL stamp its rows clean at that same revision, the one the engine records with the body (pimdir SYNC §5), never at the body's hash: the next pass SHALL read the event unchanged, and a push SHALL find its `If-Match` held.
+
+#### Scenario: An event edited on the phone, read twice
+- GIVEN an event a calendar app edited
+- WHEN two phone passes run
+- THEN the first brings the edit into the store and stamps the rows at the revision it listed, and the second reads no change
 
 ### Requirement: The phone's calendars take bounded data
 The phone mirror SHALL list a secondly or minutely series instance by instance rather than hand its rule to the provider, and SHALL carry at most 5 reminders an event, 1024 characters of title and of location and 16 384 of description, cut between characters, the store keeping the whole text.
@@ -220,6 +254,22 @@ A Graph event create SHALL carry a `transactionId`, the hex of the first 16 byte
 - GIVEN an event with attendees created on Graph, the answer lost
 - WHEN the next pass pushes the staged create again
 - THEN it names the same transaction, and Graph keeps one event
+
+### Requirement: A series is created whole
+A series created on Graph or Google SHALL carry what it sets apart: on Graph its `EXDATE`s and overrides, each written through its instance after the master (an excluded or cancelled occurrence deleted, an override patched); on Google its overrides the same way, its `EXDATE`s riding in the master's recurrence. Where attendees would be told, the master SHALL be created without them (Google: inserted with `sendUpdates=none`), the occurrences written telling nobody, an override naming the series' attendees leaving them to the series, and the attendees added to the master last (Google: `sendUpdates=all`), so each is invited once. If an occurrence or the attendees cannot be written, the master SHALL be deleted again and the push answered rejected (412, the create staying staged), or refused (422, held as a calendar push refused as it stands is) when the occurrence was refused for good. An override of an occurrence the series does not have, and an override of this and future occurrences (`RANGE=THISANDFUTURE`), SHALL be refused, on a create before anything is written, as on an update.
+
+#### Scenario: A weekly series with an exception
+- GIVEN a new weekly series with Ada invited, one occurrence excluded and one moved
+- WHEN it is pushed to a Graph calendar
+- THEN Graph receives the master without Ada, the moved instance, the excluded instance deleted, then Ada added to the master
+
+#### Scenario: An override of no occurrence
+- GIVEN a new series overriding a day its rule never reaches
+- WHEN it is pushed to Google
+- THEN the inserted master is deleted again, telling nobody, and the push is refused
+
+### Requirement: A multiget row not answered as gone keeps its entry
+A `calendar-multiget` row answered without its data SHALL be logged and, unless it is a 404 or a 410 (the entry gone, left out), read alone by a `GET`; one still unreadable alone SHALL fail the fetch, and with it the round, never be left out of a complete round, which would retire the entry on the phone.
 
 ### Requirement: The agenda builds off the main thread
 The agenda SHALL read its window on a thread of its own and draw the result on the main thread, the last reload asked winning. With no index, an entry's expansion SHALL be kept while the window shown (the week, or the list's) and its object stay the same.
@@ -351,3 +401,33 @@ A phone pass finding more than half of at least 20 of a calendar's entries delet
 
 ### Requirement: A new alarm carries its own UID
 An alarm added on the phone SHALL carry a UID of its own, a random UUID (RFC 9074), so a merge matches it by identity rather than by position; alarms read without one are kept as they are.
+
+### Requirement: An entry is keyed by its UID
+A calendar entry or task SHALL be filed under the key pimdir STORAGE §9 assigns from its `UID` (Annex A.3, A.4; offline-store "An item's link id follows STORAGE §9"), never under its resource name: the `UID` verbatim, `esc:` before one beginning with a reserved prefix, the `hash:` fallback over its bytes for none. A second resource a calendar holds under one `UID` SHALL be kept as an item of its own, under the key io-pimdir mints over its handle (`dup:<UID>#<handle>`). An entry created in the app or on the phone SHALL be staged under its `UID`, and filed on a CalDAV server as `<UID>.ics`.
+
+#### Scenario: Two resources, one UID
+- GIVEN a CalDAV calendar holding `a.ics` and `b.ics`, both stating `UID:e-1`
+- WHEN it is synced
+- THEN the store holds `e-1` and `dup:e-1#b.ics`
+
+### Requirement: An entry that is not UTF-8 is kept as served
+A CalDAV entry whose bytes are not UTF-8 SHALL be stored as its server sent them (offline-store "A DAV body is stored as served"), shown on the phone read lossily, and never written back as text: an edit of it in the app is refused, one in a calendar app is put back from the store, and the push of such a body is answered refused.
+
+### Requirement: A calendar push refused as it stands is held
+An entry or task push the server refuses as it stands SHALL be answered refused with the server's reason, held by the engine on its binding and reported every sync (offline-store, "A change refused as it stands is held"), the calendar's other changes pushed. The bridge SHALL read the refusal off the answer, as for a contact push (carddav-sync, "A contact push refused as it stands is held"): a CalDAV, Calendar API, Tasks API or Graph status naming the request, no quota nor rate limit, and a JMAP `CalendarEvent/set` error naming the change; and it SHALL answer refused every write it refuses for good itself (422): an occurrence no write of the backend can carry, an override of no instance or of this and future occurrences. A JMAP `overQuota` SHALL stay a wait (412). An entry gone (404) SHALL stay gone first, a removal converging on it; a 412 SHALL stay the stale guard, rejected; a create Fastmail answers 403 for a second resource of one `UID`, or 409, SHALL stay rejected and staged, as before; a move into another calendar keeps its own rule, rejected.
+
+#### Scenario: One entry of three refused
+- GIVEN three entries created on the phone in a CalDAV calendar, the server answering one create 400
+- WHEN the calendar syncs
+- THEN the other two land, the refused one is recorded on its binding and reported, and the next sync asks the server nothing for it
+
+### Requirement: A floating entry is anchored for Google and Graph
+An entry holding a floating date-time (RFC 5545 3.3.5) pushed to Google or Graph, neither of which stores one, SHALL be anchored in the phone's zone: each floating `DTSTART`, `DTEND`, `RECURRENCE-ID`, `EXDATE` and `RDATE` of its events SHALL take that zone's `TZID`, the object SHALL define the zone by the `VTIMEZONE` Java's platform rules give (from the year before the pass on), and a floating `UNTIL` bounding a series whose start is floating SHALL be written as the UTC instant its wall time names in that zone (RFC 5545 3.3.10). With no zone of the phone's, the times SHALL be read in UTC. An entry holding no floating time SHALL be written as it stands. A phone-made entry is zoned already; this reaches an entry uploaded from a CalDAV or JMAP account.
+
+#### Scenario: A floating series copied to Google
+- GIVEN a weekly series at 10:00 floating, `UNTIL=20261231T100000`, on a phone in Europe/Paris
+- WHEN it is pushed to a Google or a Graph calendar
+- THEN it is accepted, starting at 10:00 Europe/Paris, its rule ending at `20261231T090000Z`
+
+### Requirement: A calendar listing is bounded
+A CalDAV `sync-collection` drain SHALL be bounded and answer a listing cut short incomplete, as a CardDAV one does (carddav-sync, "A DAV listing is bounded"), so no entry is retired by absence from it.

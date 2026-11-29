@@ -25,7 +25,7 @@ use std::{
 };
 
 use io_pimdir::intent::PimdirSubmit;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use url::Url;
 
 use crate::{
@@ -33,13 +33,12 @@ use crate::{
     client::{Auth, Client, Host, jmap::Jmap, msgraph::Msgraph, parse_url},
     error::{BridgeError, REFUSED},
     mail::{
-        Mailbox, compose,
+        Mailbox, SendFailure, compose,
         gmail::{Gmail, belongs},
         gmail_step::{self, GmailRun},
         imap::{self, ImapState},
-        jmap_step::{self, JmapRun, StepRequest},
+        jmap_step::{self, JmapRun},
         listing::{Floor, FloorReply, MailPage, MailRequest, Named, Scope},
-        msgraph::{GraphFetched, StepAsk},
         smtp,
     },
     offline::{summary::SummaryJson, wire::sorted},
@@ -222,7 +221,9 @@ impl MailSession {
         }
     }
 
-    /// The IMAP session bound to the call about to use it.
+    /// The IMAP session bound to the call about to use it, opened again
+    /// first where a call before left an answer part unread on it
+    /// ([`imap::ImapSession::signed`]).
     ///
     /// Refuses an HTTP session rather than opening a second connection
     /// behind the caller's back: a verb reaching for this there has not
@@ -231,8 +232,9 @@ impl MailSession {
         &'a mut self,
         client: &'a mut Client<H>,
     ) -> Result<imap::ImapSession<'a, H>, BridgeError> {
+        let auth = self.account.account().auth;
         match &mut self.kind {
-            MailKind::Imap(state) => Ok(imap::ImapSession::bind(client, state)),
+            MailKind::Imap(state) => imap::ImapSession::signed(client, state, auth),
             MailKind::Jmap(_) | MailKind::Graph(_) | MailKind::Gmail(_) => {
                 Err("This account speaks HTTP, which has no IMAP session".into())
             }
@@ -240,22 +242,12 @@ impl MailSession {
     }
 }
 
-/// What a step is asked, each backend reading what it needs.
+/// What a Gmail step is asked.
 #[derive(Deserialize)]
 pub struct MailStepRequest {
-    /// How many messages the step brings, every backend; which of a listed
-    /// page the store holds is asked of it ([`Client::held`]).
+    /// How many messages the step brings; which of a listed page the store
+    /// holds is asked of it ([`Client::held`]).
     pub count: usize,
-    /// The instant (RFC 3339) the step starts below: Graph, and JMAP once
-    /// no anchor is left.
-    pub frontier: Option<String>,
-    /// The account's bound, Graph.
-    pub bound: Option<String>,
-    /// The anchors the last step answered, oldest first, JMAP.
-    pub anchors: Vec<String>,
-    /// The mailboxes stepped, by name: Graph and a JMAP account step.
-    #[serde(default)]
-    pub mailboxes: Vec<String>,
 }
 
 /// The step [`Mail::step`] takes.
@@ -278,34 +270,21 @@ pub struct MessageFetch<'a> {
     pub dir: &'a Path,
 }
 
-/// What one step brought, its shape the backend's ([`Mail::step`]).
+/// What one Gmail step brought ([`Mail::step`]).
 #[derive(Serialize)]
-#[serde(untagged, rename_all_fields = "camelCase")]
-pub enum MailStepReply {
-    /// A Gmail or JMAP step.
-    Named {
-        /// The anchors the next step starts from, JMAP only.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        anchors: Option<Vec<String>>,
-        /// Whether the step walked by reception rather than by `Date`.
-        by_reception: bool,
-        /// Whether the step reached the end of the account.
-        exhausted: bool,
-        /// The account's state read before the step (JMAP's `Email` state).
-        history_id: String,
-        /// The messages stepped.
-        items: Vec<NamedStepItem>,
-    },
-    /// A Graph step.
-    Graph {
-        /// Whether the step reached the end of the mailboxes.
-        exhausted: bool,
-        /// The messages stepped.
-        items: Vec<GraphStepItem>,
-    },
+#[serde(rename_all = "camelCase")]
+pub struct MailStepReply {
+    /// Whether the step walked by reception rather than by `Date`.
+    pub by_reception: bool,
+    /// Whether the step reached the end of the account.
+    pub exhausted: bool,
+    /// The account's history id read before the step.
+    pub history_id: String,
+    /// The messages stepped.
+    pub items: Vec<NamedStepItem>,
 }
 
-/// One message of a Gmail or JMAP step: named as a listed one is, with
+/// One message of a Gmail step: named as a listed one is, with
 /// the mailboxes it is a member of, by name, and its file.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -317,40 +296,21 @@ pub struct NamedStepItem {
     /// The identity hint its summary states ([`Named::link_id`]).
     pub link_id: String,
     /// The mailboxes it is a member of, by name.
-    pub mailboxes: Vec<String>,
+    pub mailboxes: Memberships,
     /// The file its body was written to.
     pub path: String,
     /// When it was received, in milliseconds since the epoch.
     pub received: Option<i64>,
     /// The file's size in octets.
     pub size: usize,
+    /// The id Gmail gives its content, its message id (pimdir SYNC §4).
+    pub server_object_id: String,
     /// Its summary's sort key, empty when it has none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub sort_key: String,
     /// Its Annex A summary.
     #[serde(serialize_with = "sorted", skip_serializing_if = "Option::is_none")]
     pub summary: Option<SummaryJson>,
-}
-
-/// One message of a Graph step: the mailbox it was stepped in and, where
-/// its body was read, its file.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphStepItem {
-    /// Its Graph id.
-    pub handle: String,
-    /// The one mailbox it was stepped in, null for a folder the step does
-    /// not name.
-    pub mailboxes: Vec<Option<String>>,
-    /// The file its body was written to, absent for a held message.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    /// When it was received, in milliseconds since the epoch.
-    pub received: Option<i64>,
-    /// Its size in octets, the file's where its body was read.
-    pub size: Option<u64>,
-    /// Its sort key, the `sentDateTime` it was stepped by.
-    pub sort_key: String,
 }
 
 /// Some messages read whole into files ([`Mail::fetch_sources`]), and the
@@ -560,13 +520,14 @@ impl<H: Host> Mail<'_, '_, H> {
         }
     }
 
-    /// One step of the account; IMAP steps from the store.
+    /// One step of a Gmail account; every other account steps from the
+    /// store.
     pub fn step(&mut self, step: &MailStep) -> Result<MailStepReply, BridgeError> {
         match self.session.kind {
-            MailKind::Jmap(_) => self.jmap_step(step),
-            MailKind::Graph(_) => self.graph_step(step),
             MailKind::Gmail(_) => self.gmail_step(step),
-            MailKind::Imap(_) => Err("An IMAP account steps from the store".into()),
+            MailKind::Imap(_) | MailKind::Jmap(_) | MailKind::Graph(_) => {
+                Err("Only a Gmail account steps through the account".into())
+            }
         }
     }
 
@@ -595,167 +556,7 @@ impl<H: Host> Mail<'_, '_, H> {
             token: &token,
         }
         .step(label.as_deref(), step.request.count, step.dir)?;
-
-        let mut items = Vec::with_capacity(stepped.messages.len());
-        for fetched in stepped.messages {
-            let mailboxes = fetched
-                .labels
-                .iter()
-                .filter(|label| belongs(&fetched.labels, label))
-                .filter_map(|label| names.get(label).cloned())
-                .collect();
-            let named = Named::new(fetched.id.clone(), fetched.flags.clone(), fetched.summary);
-            items.push(NamedStepItem {
-                flags: named.flags,
-                handle: named.handle,
-                link_id: named.link_id,
-                mailboxes,
-                path: fetched.path.to_string_lossy().into_owned(),
-                received: fetched.received,
-                size: fetched.size,
-                sort_key: named.sort_key,
-                summary: named.summary,
-            });
-        }
-        Ok(MailStepReply::Named {
-            anchors: None,
-            by_reception: true,
-            exhausted: stepped.exhausted,
-            history_id: stepped.history_id,
-            items,
-        })
-    }
-
-    /// One step of a JMAP account ([`Jmap::step`]), each message with the
-    /// mailboxes its `mailboxIds` file it in, by name.
-    ///
-    /// The trash and the junk are left out of an account step, the roster
-    /// read afresh for the roles naming them.
-    fn jmap_step(&mut self, step: &MailStep) -> Result<MailStepReply, BridgeError> {
-        let request = step.request;
-        let listed = self.http_roster()?;
-        // NOTE: an account step naming its mailboxes (the filter's ticks)
-        // leaves every other out, bringing nothing none of them would file.
-        let excluded = listed
-            .iter()
-            .filter(|(_, listed)| {
-                listed.role == "trash"
-                    || listed.role == "junk"
-                    || (!request.mailboxes.is_empty() && !request.mailboxes.contains(&listed.name))
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        let names: HashMap<String, String> = listed
-            .iter()
-            .map(|(id, listed)| (id.clone(), listed.name.clone()))
-            .collect();
-        self.session.listing().remember(listed);
-        let only = match step.mailbox.is_empty() {
-            true => None,
-            false => Some(self.mailbox_id(step.mailbox)?),
-        };
-
-        let url = self.session.jmap_url()?;
-        let asked = StepRequest {
-            mailbox: only.as_deref(),
-            excluded,
-            sent_at: false,
-            anchors: &request.anchors,
-            frontier: request.frontier.as_deref(),
-            count: request.count,
-        };
-        let stepped = Jmap {
-            client: self.client,
-            session_url: url,
-            auth: self.session.auth(),
-        }
-        .step(asked, step.dir)?;
-
-        let mut items = Vec::with_capacity(stepped.items.len());
-        for item in stepped.items {
-            let mailboxes = item
-                .mailboxes
-                .iter()
-                .filter_map(|id| names.get(id).cloned())
-                .collect();
-            items.push(NamedStepItem {
-                flags: item.named.flags,
-                handle: item.named.handle,
-                link_id: item.named.link_id,
-                mailboxes,
-                path: item.path.to_string_lossy().into_owned(),
-                received: item.received,
-                size: item.size,
-                sort_key: item.named.sort_key,
-                summary: item.named.summary,
-            });
-        }
-        Ok(MailStepReply::Named {
-            anchors: Some(stepped.anchors),
-            by_reception: stepped.by_reception,
-            exhausted: stepped.exhausted,
-            history_id: stepped.state,
-            items,
-        })
-    }
-
-    /// One step of a Graph account ([`Msgraph::step`]) below the frontier.
-    ///
-    /// Over the `mailboxes` named, or `mailbox` alone for a filtered view
-    /// (its own frontier then); a held message's body is never read again.
-    fn graph_step(&mut self, step: &MailStep) -> Result<MailStepReply, BridgeError> {
-        let request = step.request;
-        let names: Vec<String> = match step.mailbox.is_empty() {
-            true => request.mailboxes.clone(),
-            false => vec![step.mailbox.to_string()],
-        };
-        let mut folders = Vec::with_capacity(names.len());
-        let mut named = HashMap::with_capacity(names.len());
-        for name in &names {
-            let id = self.mailbox_id(name)?;
-            named.insert(id.clone(), name.clone());
-            folders.push(id);
-        }
-
-        let ask = StepAsk {
-            folders: &folders,
-            alone: !step.mailbox.is_empty(),
-            frontier: request.frontier.as_deref(),
-            bound: request.bound.as_deref(),
-            count: request.count,
-        };
-        let token = self.session.auth().secret().to_string();
-        let (stepped, fetched) = Msgraph {
-            client: self.client,
-            token: &token,
-        }
-        .step(&ask, step.dir)?;
-        let mut files: HashMap<String, GraphFetched> = fetched
-            .into_iter()
-            .map(|fetched| (fetched.id.clone(), fetched))
-            .collect();
-
-        let items = stepped
-            .messages
-            .into_iter()
-            .map(|message| {
-                let file = files.remove(&message.id);
-                GraphStepItem {
-                    mailboxes: vec![named.get(&message.folder).cloned()],
-                    path: file
-                        .as_ref()
-                        .map(|file| file.path.to_string_lossy().into_owned()),
-                    received: message.received,
-                    size: file.map_or(message.size, |file| Some(file.size as u64)),
-                    sort_key: message.date,
-                    handle: message.id,
-                }
-            })
-            .collect();
-        Ok(MailStepReply::Graph {
-            exhausted: stepped.exhausted,
-            items,
-        })
+        Ok(gmail_reply(stepped, &names))
     }
 
     /// Some messages read whole into files, and the ids gone.
@@ -906,8 +707,10 @@ impl<H: Host> Mail<'_, '_, H> {
         }
     }
 
-    /// Relocates one message.
-    pub fn relocate(&mut self, transfer: &MessageTransfer) -> Result<(), BridgeError> {
+    /// Relocates one message, answering the handle the server states it
+    /// took in the target (pimdir SYNC §4: an IMAP `COPYUID`, Graph's new
+    /// id), `None` where it states none or the handle stays the message's.
+    pub fn relocate(&mut self, transfer: &MessageTransfer) -> Result<Option<String>, BridgeError> {
         let MessageTransfer {
             mailbox,
             id,
@@ -930,7 +733,7 @@ impl<H: Host> Mail<'_, '_, H> {
                 // NOTE: as Gmail's below, so the target listed after the
                 // move in this pass replays it and lands the message.
                 self.session.jmap_run().refiled();
-                Ok(())
+                Ok(None)
             }
             MailKind::Graph(_) => {
                 let (_, to) = self.mailbox_ids(mailbox, target)?;
@@ -951,7 +754,7 @@ impl<H: Host> Mail<'_, '_, H> {
                 // same run asks Gmail what the change left, and the target
                 // listed after it lands the message in this pass.
                 self.session.gmail_run().refiled(id);
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -1096,10 +899,9 @@ impl<H: Host> Mail<'_, '_, H> {
                     session_url: url,
                     auth: self.session.auth(),
                 };
-                if let Err(err) = jmap.send_message(&composed) {
-                    let unanswered = jmap.client.unanswered();
+                if let Err(failed) = jmap.send_message(&composed) {
                     let limited = jmap.client.limited();
-                    return Err(Refused::http(err, unanswered, limited, |status| {
+                    return Err(Refused::http(failed, limited, |status| {
                         matches!(status, 413 | REFUSED)
                     }));
                 }
@@ -1112,10 +914,9 @@ impl<H: Host> Mail<'_, '_, H> {
                     client: self.client,
                     token: self.session.auth().secret(),
                 };
-                if let Err(err) = graph.send_message(raw) {
-                    let unanswered = graph.client.unanswered();
+                if let Err(failed) = graph.send_message(raw) {
                     let limited = graph.client.limited();
-                    return Err(Refused::http(err, unanswered, limited, refused_by_api));
+                    return Err(Refused::http(failed, limited, refused_by_api));
                 }
                 Ok(None)
             }
@@ -1130,10 +931,9 @@ impl<H: Host> Mail<'_, '_, H> {
                 };
                 let id = match gmail.send_message(raw) {
                     Ok(id) => id,
-                    Err(err) => {
-                        let unanswered = gmail.client.unanswered();
+                    Err(failed) => {
                         let limited = gmail.client.limited();
-                        return Err(Refused::http(err, unanswered, limited, refused_by_api));
+                        return Err(Refused::http(failed, limited, refused_by_api));
                     }
                 };
                 let filed = match gmail.envelope(&id) {
@@ -1212,6 +1012,78 @@ impl<H: Host> Mail<'_, '_, H> {
     }
 }
 
+/// The name the store files Gmail's All Mail under: a hidden collection no
+/// roster lists, mirrored by the app's `PimdirCollections.ALL_MAIL`.
+pub const ALL_MAIL: &str = "\u{1}all";
+
+/// The mailboxes a stepped message is a member of, by name: never none.
+///
+/// A first mailbox and the rest, so a message filed nowhere is no value it
+/// can hold; it crosses JNI as one list.
+#[derive(Debug)]
+pub struct Memberships {
+    first: String,
+    rest: Vec<String>,
+}
+
+impl Memberships {
+    /// A Gmail message's: All Mail, which holds every message, then each
+    /// mailbox of `names` (the roster's, by label id) its `labels` make it
+    /// a member of ([`belongs`]).
+    ///
+    /// A label the roster does not hold (a category, a marker) files it
+    /// nowhere else.
+    pub fn gmail(labels: &[String], names: &HashMap<String, String>) -> Self {
+        Self {
+            first: ALL_MAIL.to_string(),
+            rest: labels
+                .iter()
+                .filter(|label| belongs(labels, label))
+                .filter_map(|label| names.get(label).cloned())
+                .collect(),
+        }
+    }
+}
+
+impl Serialize for Memberships {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut list = serializer.serialize_seq(Some(1 + self.rest.len()))?;
+        list.serialize_element(&self.first)?;
+        for name in &self.rest {
+            list.serialize_element(name)?;
+        }
+        list.end()
+    }
+}
+
+/// A Gmail step's reply, each message with its [`Memberships::gmail`],
+/// `names` naming the roster's mailboxes by label id.
+fn gmail_reply(stepped: gmail_step::Stepped, names: &HashMap<String, String>) -> MailStepReply {
+    let mut items = Vec::with_capacity(stepped.messages.len());
+    for fetched in stepped.messages {
+        let mailboxes = Memberships::gmail(&fetched.labels, names);
+        let named = Named::new(fetched.id.clone(), fetched.flags.clone(), fetched.summary);
+        items.push(NamedStepItem {
+            flags: named.flags,
+            handle: named.handle,
+            link_id: named.link_id,
+            mailboxes,
+            path: fetched.path.to_string_lossy().into_owned(),
+            received: fetched.received,
+            size: fetched.size,
+            server_object_id: fetched.id.clone(),
+            sort_key: named.sort_key,
+            summary: named.summary,
+        });
+    }
+    MailStepReply {
+        by_reception: true,
+        exhausted: stepped.exhausted,
+        history_id: stepped.history_id,
+        items,
+    }
+}
+
 /// Whether Graph or Gmail refused a submission for good, by its status.
 fn refused_by_api(status: u16) -> bool {
     matches!(status, 400 | 403 | 404 | 413 | 422)
@@ -1247,11 +1119,13 @@ impl Refused {
 
     /// A failed HTTP send: refused for good when `refused` says so of its
     /// status and no rate or quota refused it (`limited`); uncertain when it
-    /// went whole and no answer came (`unanswered`) or a server error did,
-    /// which a gateway may give after the work was done; else transient.
-    fn http(err: BridgeError, unanswered: bool, limited: bool, refused: fn(u16) -> bool) -> Self {
+    /// went whole and no verdict was read ([`SendFailure::taken`]) or a
+    /// server error came, which a gateway may give after the work was done;
+    /// else transient.
+    fn http(failed: SendFailure, limited: bool, refused: fn(u16) -> bool) -> Self {
+        let SendFailure { error: err, taken } = failed;
         let permanent = !limited && err.status.is_some_and(refused);
-        let uncertain = !permanent && uncertain(err.status, unanswered);
+        let uncertain = !permanent && uncertain(err.status, taken);
         Self {
             message: err.to_string(),
             permanent,
@@ -1261,24 +1135,37 @@ impl Refused {
     }
 }
 
-/// Whether an HTTP send that failed with `status` (none when no answer
-/// was read) may have been carried out.
-fn uncertain(status: Option<u16>, unanswered: bool) -> bool {
+/// Whether an HTTP send that failed with `status` (none when no status
+/// was read) may have been carried out, `taken` when its request went
+/// whole.
+fn uncertain(status: Option<u16>, taken: bool) -> bool {
     match status {
-        None => unanswered,
+        None => taken,
         Some(status) => matches!(status, 500 | 502 | 503 | 504),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::mail::{Mailbox, session::*};
+    use std::{fs, path::PathBuf};
+
+    use io_pimdir::summary::mail::PimdirMailSummary;
+    use serde_json::json;
+
+    use crate::{
+        client::fake::{FakeRequest, FakeResponse, FakeServer, jmap_session},
+        mail::{
+            Mailbox, gmail,
+            imap::tests::{Scripted, daily, state as imap_state},
+            session::*,
+        },
+    };
 
     /// A send with no answer, or a server error a gateway may give after
     /// the work, may have gone; a refusal before the work did not.
     #[test]
     fn a_send_is_uncertain_without_a_verdict() {
-        assert!(uncertain(None, true), "written whole, never answered");
+        assert!(uncertain(None, true), "written whole, no verdict read");
         assert!(!uncertain(None, false), "failed before it was written");
         assert!(uncertain(Some(503), false));
         assert!(uncertain(Some(504), false));
@@ -1293,9 +1180,9 @@ mod tests {
             status: Some(403),
             ..Default::default()
         };
-        let limited = Refused::http(forbidden(), false, true, refused_by_api);
+        let limited = Refused::http(forbidden().into(), true, refused_by_api);
         assert!(!limited.permanent && !limited.uncertain);
-        assert!(Refused::http(forbidden(), false, false, refused_by_api).permanent);
+        assert!(Refused::http(forbidden().into(), false, refused_by_api).permanent);
     }
 
     fn roster(names: &[&str]) -> Vec<(String, Mailbox)> {
@@ -1305,6 +1192,7 @@ mod tests {
                 (
                     format!("id-{name}"),
                     Mailbox {
+                        label: name.to_string(),
                         name: name.to_string(),
                         role: String::new(),
                     },
@@ -1356,5 +1244,358 @@ mod tests {
         let failed = listing.resolve("Inbox", || Err("offline".into()));
         assert_eq!(failed.unwrap_err().message, "offline");
         assert!(listing.ids.is_empty());
+    }
+
+    /// A message from Jane to Ada.
+    const SENT: &str = "From: jane@example.com\r\n\
+        To: ada@example.com\r\n\
+        Subject: Hi\r\n\
+        Message-ID: <m1@example.com>\r\n\
+        \r\n\
+        Hello\r\n";
+
+    /// A message's file written into `dir`, as a step writes it.
+    fn written(dir: &Path, id: &str) -> PathBuf {
+        let path = dir.join(id);
+        fs::write(&path, SENT).unwrap();
+        path
+    }
+
+    /// The mailboxes each item of `reply` is filed in, by handle.
+    fn filed(reply: &MailStepReply) -> Vec<(String, serde_json::Value)> {
+        let reply = serde_json::to_value(reply).unwrap();
+        reply["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let handle = item["handle"].as_str().unwrap().to_string();
+                (handle, item["mailboxes"].clone())
+            })
+            .collect()
+    }
+
+    /// A Gmail message lands in All Mail whatever its labels: one under a
+    /// label the roster does not hold (a category, a label made since) is
+    /// filed there alone, never nowhere.
+    #[test]
+    fn a_gmail_message_under_an_unknown_label_is_filed_in_all_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = |id: &str, labels: &[&str]| gmail::Fetched {
+            id: id.into(),
+            path: written(dir.path(), id),
+            size: SENT.len(),
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+            flags: Vec::new(),
+            received: None,
+            summary: PimdirMailSummary::default(),
+        };
+        let stepped = gmail_step::Stepped {
+            history_id: "h1".into(),
+            messages: vec![
+                fetched("m1", &["INBOX", "Label_1"]),
+                fetched("m2", &["Label_9", "UNREAD"]),
+            ],
+            exhausted: false,
+        };
+        let names = HashMap::from([
+            ("INBOX".to_string(), "INBOX".to_string()),
+            ("Label_1".to_string(), "Clients".to_string()),
+        ]);
+
+        let reply = gmail_reply(stepped, &names);
+
+        assert_eq!(
+            filed(&reply),
+            [
+                ("m1".into(), json!(["\u{1}all", "INBOX", "Clients"])),
+                ("m2".into(), json!(["\u{1}all"])),
+            ]
+        );
+    }
+
+    /// Submits [`SENT`] through an HTTP session over `base_url`, signed in
+    /// with `token`, to a server answering with `handler`; answers the
+    /// verdict and how many requests reached the server.
+    fn submitted(
+        kind: MailKind,
+        base_url: &str,
+        token: &str,
+        handler: impl FnMut(&FakeRequest) -> FakeResponse,
+    ) -> (Result<Option<String>, Refused>, usize) {
+        let account = serde_json::from_value(json!({ "baseUrl": base_url, "secret": token }));
+        let mut session = MailSession {
+            account: account.unwrap(),
+            kind,
+            gmail: Arc::default(),
+            jmap: Arc::default(),
+            run: 0,
+        };
+        let intent = PimdirSubmit::from_payload(
+            r#"{"v":1,"source":"s","from":"jane@example.com","rcpts":["ada@example.com"]}"#,
+        )
+        .unwrap();
+        let mut client = Client::new(FakeServer::new(handler));
+        let mut mail = Mail {
+            session: &mut session,
+            client: &mut client,
+        };
+        let verdict = mail.submit(SENT.as_bytes(), &intent);
+        (verdict, client.host.requests.len())
+    }
+
+    /// What a verdict says, for a failed assertion.
+    fn said(verdict: &Result<Option<String>, Refused>) -> String {
+        match verdict {
+            Ok(id) => format!("sent: {id:?}"),
+            Err(refused) => format!(
+                "{} (permanent {}, uncertain {})",
+                refused.message, refused.permanent, refused.uncertain
+            ),
+        }
+    }
+
+    /// Whether a verdict parks the message as possibly sent.
+    fn parked_uncertain(verdict: &Result<Option<String>, Refused>) -> bool {
+        match verdict {
+            Ok(_) => false,
+            Err(refused) => !refused.permanent && refused.uncertain,
+        }
+    }
+
+    /// Gmail took the message and answered a body that does not parse: the
+    /// send may have gone, so it is never sent again.
+    #[test]
+    fn a_gmail_send_answered_200_unparsed_is_parked_uncertain() {
+        let (verdict, requests) = submitted(
+            MailKind::Gmail(MailListing::default()),
+            "google://",
+            "token-d1-gmail",
+            |request| {
+                assert_eq!(request.path, "/gmail/v1/users/me/messages/send");
+                FakeResponse {
+                    content_type: "application/json",
+                    body: b"<html>accepted</html>".to_vec(),
+                    ..FakeResponse::empty(200)
+                }
+            },
+        );
+        assert!(
+            parked_uncertain(&verdict),
+            "a 200 is a send that went: {}",
+            said(&verdict)
+        );
+        assert_eq!(requests, 1);
+    }
+
+    /// Graph answered its 202 and the connection dropped before the body.
+    #[test]
+    fn a_graph_send_cut_after_its_status_is_parked_uncertain() {
+        let (verdict, requests) = submitted(
+            MailKind::Graph(MailListing::default()),
+            "msgraph://",
+            "token-d1-graph",
+            |request| {
+                assert_eq!(request.path, "/v1.0/me/sendMail");
+                FakeResponse::cut(202, 16)
+            },
+        );
+        assert!(
+            parked_uncertain(&verdict),
+            "a 202 is a send that went: {}",
+            said(&verdict)
+        );
+        assert_eq!(requests, 1);
+    }
+
+    /// The JMAP server answered the submission with a body that does not
+    /// parse: the submission may have been created.
+    #[test]
+    fn a_jmap_submission_answered_200_unparsed_is_parked_uncertain() {
+        let session = jmap_session(
+            json!({
+                "urn:ietf:params:jmap:core": {},
+                "urn:ietf:params:jmap:mail": {},
+                "urn:ietf:params:jmap:submission": {},
+            }),
+            json!({
+                "urn:ietf:params:jmap:mail": "u42",
+                "urn:ietf:params:jmap:submission": "u42",
+            }),
+        );
+        let mut session = serde_json::to_value(session).unwrap();
+        session["uploadUrl"] = json!("https://api.example.com/jmap/upload/{accountId}/");
+        let (verdict, _) = submitted(
+            MailKind::Jmap(MailListing::default()),
+            "jmap://api.example.com/jmap/session",
+            "token-d1-jmap",
+            |request| jmap_answer(request, &session),
+        );
+        assert!(
+            parked_uncertain(&verdict),
+            "the submission may exist: {}",
+            said(&verdict)
+        );
+
+        let (verdict, _) = submitted(
+            MailKind::Jmap(MailListing::default()),
+            "jmap://api.example.com/jmap/session",
+            "token-d1-jmap-unbuilt",
+            |request| match request.path.as_str() {
+                "/jmap/session" => FakeResponse::json(200, &session),
+                _ => FakeResponse::lost(),
+            },
+        );
+        assert!(
+            !parked_uncertain(&verdict),
+            "nothing was submitted before the submission's own request: {}",
+            said(&verdict)
+        );
+    }
+
+    /// A JMAP server serving `session`, taking the message into Drafts and
+    /// answering its submission with a body that does not parse.
+    fn jmap_answer(request: &FakeRequest, session: &serde_json::Value) -> FakeResponse {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/jmap/session") => FakeResponse::json(200, session),
+            ("POST", "/jmap/upload/u42/") => FakeResponse::json(
+                201,
+                &json!({
+                    "accountId": "u42",
+                    "blobId": "blob1",
+                    "type": "message/rfc822",
+                    "size": request.body.len(),
+                }),
+            ),
+            ("POST", "/jmap/") => {
+                let calls = request.json::<serde_json::Value>()["methodCalls"].clone();
+                let (name, id) = (calls[0][0].as_str().unwrap(), &calls[0][2]);
+                let result = match name {
+                    "Identity/get" => json!({
+                        "accountId": "u42", "state": "i1", "notFound": [],
+                        "list": [{ "id": "i1", "name": "", "email": "jane@example.com" }],
+                    }),
+                    "Mailbox/get" => json!({
+                        "accountId": "u42", "state": "m1", "notFound": [],
+                        "list": [
+                            { "id": "mb-drafts", "name": "Drafts", "role": "drafts" },
+                            { "id": "mb-sent", "name": "Sent", "role": "sent" },
+                        ],
+                    }),
+                    "Email/import" => json!({
+                        "accountId": "u42", "oldState": "e1", "newState": "e2",
+                        "created": { "m0": {
+                            "id": "email1", "blobId": "blob1", "threadId": "t1", "size": 1,
+                        } },
+                    }),
+                    "EmailSubmission/set" => {
+                        return FakeResponse {
+                            content_type: "application/json",
+                            body: b"<html>accepted</html>".to_vec(),
+                            ..FakeResponse::empty(200)
+                        };
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                let body = json!({
+                    "methodResponses": [[name, result, id]],
+                    "sessionState": "s1",
+                });
+                FakeResponse::json(200, &body)
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
+    /// Reads messages 1 to 3 of the INBOX through an IMAP session held
+    /// over `client`, as a fill reads bodies.
+    fn read_three(
+        session: &mut MailSession,
+        client: &mut Client<Scripted>,
+    ) -> Result<Vec<(String, String)>, BridgeError> {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = ["1", "2", "3"].map(String::from).to_vec();
+        let fetch = MessageFetch {
+            mailbox: "INBOX",
+            ids: &ids,
+            dir: dir.path(),
+        };
+        let read = Mail { session, client }.fetch_sources(&fetch)?;
+        let mut bodies: Vec<(String, String)> = read
+            .items
+            .into_iter()
+            .map(|source| match source {
+                MessageSource::Plain { id, path, .. } => (id, fs::read_to_string(path).unwrap()),
+                MessageSource::Labelled { .. } => panic!("an IMAP source is plain"),
+            })
+            .collect();
+        bodies.sort();
+        Ok(bodies)
+    }
+
+    /// An IMAP account's session, signed in already.
+    fn imap_session() -> MailSession {
+        let account = serde_json::from_value(json!({
+            "baseUrl": "imaps://jane@example.org",
+            "login": "jane",
+            "secret": "secret",
+        }));
+        MailSession {
+            account: account.unwrap(),
+            kind: MailKind::Imap(Box::new(imap_state(Vec::new()))),
+            gmail: Arc::default(),
+            jmap: Arc::default(),
+            run: 0,
+        }
+    }
+
+    /// The bodies of messages 1 to 3 as the scripted server holds them.
+    fn three_bodies(host: &Scripted) -> Vec<(String, String)> {
+        (1..=3)
+            .map(|uid| (uid.to_string(), host.message(uid).unwrap().body()))
+            .collect()
+    }
+
+    /// A batch failing on a body announced past its bound leaves the rest
+    /// of its answer on the connection: the connection opens again, so the
+    /// commands after it read their own answers, and the batch is read one
+    /// message after another.
+    #[test]
+    fn an_imap_batch_failing_mid_answer_opens_the_connection_again() {
+        let mut client = Client::new(Scripted::new(daily(3)));
+        client.host.oversized = Some(2);
+        let mut session = imap_session();
+
+        let first = read_three(&mut session, &mut client);
+        client.host.oversized = None;
+        let second = read_three(&mut session, &mut client);
+
+        let bodies = three_bodies(&client.host);
+        let message = |read: Result<_, BridgeError>| read.map_err(|err| err.message);
+        assert_eq!(
+            (message(first), message(second)),
+            (Ok(bodies.clone()), Ok(bodies))
+        );
+        assert_eq!(client.host.resets, 1);
+    }
+
+    /// A batch naming no UID on its FETCH lines cannot tell its bodies
+    /// apart: every batch after it is read one message after another.
+    #[test]
+    fn an_imap_batch_naming_no_uid_is_read_one_message_after_another() {
+        let mut client = Client::new(Scripted::new(daily(3)));
+        client.host.uidless = true;
+        let mut session = imap_session();
+
+        let first = read_three(&mut session, &mut client);
+        let second = read_three(&mut session, &mut client);
+
+        let bodies = three_bodies(&client.host);
+        let message = |read: Result<_, BridgeError>| read.map_err(|err| err.message);
+        assert_eq!(
+            (message(first), message(second)),
+            (Ok(bodies.clone()), Ok(bodies))
+        );
+        assert_eq!(client.host.resets, 1, "the second read sends no batch");
     }
 }

@@ -250,7 +250,7 @@ checksum = "5b68712c02bff2348323c1441ab2e8528e32af4f8f9edf29356356290328c8e6"
 dependencies = [
  "domain-macros",
  "hashbrown 0.17.1",
- "jiff",
+ "jiff 0.2.39",
  "octseq",
  "serde",
 ]
@@ -334,9 +334,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -409,11 +409,11 @@ dependencies = [
 
 [[package]]
 name = "ical-rs"
-version = "0.7.0"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dbc009237124ae236eb886a57bda65357729b6b8ff7ad21113de2cea933e02a"
+checksum = "87c99e9e61b28da43ab66a0c676ba4678b3060cd4ba6690e6295f5e0085b6496"
 dependencies = [
- "jiff",
+ "jiff 1.0.0",
  "jiff-tzdb",
  "memchr",
  "serde_json",
@@ -552,13 +552,13 @@ dependencies = [
 
 [[package]]
 name = "io-gcal"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f90bcd166081f4f32c4c3fec0fb372703edb6ae36c7583c9a0363583e54cead4"
+checksum = "30688344ee65594f121140f1ad8a7892c597c2fa5c3372f5c2a79443c7a5e83e"
 dependencies = [
  "ical-rs",
  "io-http",
- "jiff",
+ "jiff 1.0.0",
  "log",
  "serde",
  "serde_json",
@@ -568,9 +568,9 @@ dependencies = [
 
 [[package]]
 name = "io-gmail"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5992425f089d8eb98b68d71f8264b1177ac188a8ad7dddd6485dbd58b00f8fc2"
+checksum = "bd99f4990ab48e66b72baf82cf8eb3662b12281e24c6d87bbe90a9135fc6f552"
 dependencies = [
  "base64-codec",
  "io-http",
@@ -583,9 +583,9 @@ dependencies = [
 
 [[package]]
 name = "io-gpeople"
-version = "0.8.1"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "980996a1bf71f18c42874b52cf3034751e6df840813a8286704e51d93f8382a2"
+checksum = "b61914d69297a5e7d85bcb9e326d2aeed9d681de0ddd83342ea4c84cebfb6142"
 dependencies = [
  "base64-codec",
  "io-http",
@@ -599,13 +599,13 @@ dependencies = [
 
 [[package]]
 name = "io-gtasks"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68cbd73ca5dbcdc3206ede79fce2201f68d36e152b226ee633274e08ba847326"
+checksum = "5ae63461115591cfc5ef54a6aa9abbc161d6736723567cd557cd2e3a59a55e6d"
 dependencies = [
  "ical-rs",
  "io-http",
- "jiff",
+ "jiff 1.0.0",
  "log",
  "serde",
  "serde_json",
@@ -615,9 +615,9 @@ dependencies = [
 
 [[package]]
 name = "io-http"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47ae262c265c95e13dc5dd88370d23b74f5e5b307d503ba208e0e6117ddfbd3e"
+checksum = "80214cd8fd62f9ce721483416c1f4cf1b924c2a11f6fd9151f0d3dfa627856ed"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -629,9 +629,9 @@ dependencies = [
 
 [[package]]
 name = "io-imap"
-version = "0.11.2"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d67554dda30954adfdffac6535ab86cd5ea491b25074c0a7df9f262c383452c"
+checksum = "6dc29abf0aaf7b213697a91648634609ff7261fbe7dbcbfe5a33095567d87937"
 dependencies = [
  "base64-codec",
  "chrono",
@@ -645,9 +645,9 @@ dependencies = [
 
 [[package]]
 name = "io-jmap"
-version = "0.10.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0590fe7ab8e2bac4b3bcb219dc4f9a300505ad1bbf544163b9a05c36a2f6be8d"
+checksum = "a884f979ba07c6cccdcba1b3a73e72f77dc6a3ec8ea8b23257983732f0b22b78"
 dependencies = [
  "ical-rs",
  "io-http",
@@ -662,14 +662,14 @@ dependencies = [
 
 [[package]]
 name = "io-msgraph"
-version = "0.9.2"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf2f9e0df97603e14e46ca58d104de5dfd77e1ca72aac1206f92e01047995837"
+checksum = "86a37b9a68d8d65069fe85dda21ec6d3d478504efbb110022150acabe615fdeb"
 dependencies = [
  "base64-codec",
  "ical-rs",
  "io-http",
- "jiff",
+ "jiff 1.0.0",
  "log",
  "serde",
  "serde_json",
@@ -679,11 +679,12 @@ dependencies = [
 
 [[package]]
 name = "io-oauth"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a1e90de37723f2e56f2e91aaf42e6bf5c6980ae018de265eb6ad4fb4d88af41"
+checksum = "4d011668b36e4e6380b4cc24edc82e1c683712e3aa0e7368f61fec8ec47e360f"
 dependencies = [
  "base64-codec",
+ "getrandom",
  "io-http",
  "log",
  "secrecy",
@@ -696,9 +697,9 @@ dependencies = [
 
 [[package]]
 name = "io-pim-discovery"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdbfcc871f62efd498a47e6d2cc3b26e5e58588f7dfbaf4eccdcb18a33651692"
+checksum = "ff57a359baebc7c90e2da6d8bf94518420e0b47c2652ca728616c2be439ee5f2"
 dependencies = [
  "base64-codec",
  "domain",
@@ -716,15 +717,16 @@ dependencies = [
 
 [[package]]
 name = "io-pimdir"
-version = "0.14.1"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f19a7e961bd806c87280d35695f5a92e7ba34b4fe971ffd7577891bae3775764"
+checksum = "afa34398376964bf05f28d269bbf84fd28152f70a6233500a068243b50f4fb22"
 dependencies = [
  "blake3",
  "encoding_rs",
  "fs4",
  "ical-rs",
- "jiff",
+ "jiff 1.0.0",
+ "libc",
  "log",
  "mime-rs",
  "rusqlite",
@@ -737,9 +739,9 @@ dependencies = [
 
 [[package]]
 name = "io-sasl"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b6725f5378a27ba94468ff1663ead20f612fa16b70839af132dca27dabfe3f"
+checksum = "b74074034a8b5a55a08c4effb9d71c64ecea0617865cdcecde04721ffd877075"
 dependencies = [
  "log",
  "secrecy",
@@ -749,9 +751,9 @@ dependencies = [
 
 [[package]]
 name = "io-smtp"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "160825eec4bad4ee026fabb088b64f9b560b9c9cd6f1c773122f43abab76efe7"
+checksum = "a03d3339c6579db6b03312807bba0443198bfae289c1b7ffbfb065308930717e"
 dependencies = [
  "base64-codec",
  "bounded-static",
@@ -765,9 +767,9 @@ dependencies = [
 
 [[package]]
 name = "io-webdav"
-version = "0.11.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b6e26fc702ab1f6fad5552b52352c5daa9f3ad3703f268be6e5b35f4abb94ab"
+checksum = "0d22a84654879a8d8f7dea688fd08a42bb85251f88d2f0f44089981e7869e30a"
 dependencies = [
  "io-http",
  "log",
@@ -790,8 +792,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ac703058abac89e5c39b0b879dce2b6b14a4ba36600c7e7e3d0c60a6883ef3c"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.2",
+ "jiff-static 0.2.39",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cc767b5763de45e810109520123bb2829a653f3a7ed9be40b2bc4f81158f595"
+dependencies = [
+ "jiff-core 1.0.0",
+ "jiff-static 1.0.0",
  "jiff-tzdb",
  "log",
  "portable-atomic",
@@ -810,22 +825,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "894f7ac42105f584100691b3bf6e6b92dd12fcfa225f6c397f95c8a94b47b68f"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.39"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dc32470c67eb7d0e9ccb74303fa925313dc04cecb1aa048beaa6f391e36a93d"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.2",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
 ]
 
 [[package]]
-name = "jiff-tzdb"
-version = "0.1.9"
+name = "jiff-static"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa8377070c6bae868759445e5a77f66d84f0b72f3a054bfb00e6d038b8282da7"
+checksum = "955491488dc99b572ea6d67b172dcd98787d00744b1fb44a5689b4e6413695a6"
+dependencies = [
+ "jiff-core 1.0.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jni"
@@ -884,9 +920,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.39.1"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -919,9 +955,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mime-rs"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64fab22816df54ec4d6650ed93ac149d33b2844315959c2f4aa773b721482ccc"
+checksum = "848722f8fb6e2c7f164f23470d9618d25ae5f33dda3c85982b5a5093f10603e8"
 dependencies = [
  "base64-codec",
  "encoding_rs",
@@ -1001,7 +1037,7 @@ dependencies = [
  "io-pimdir",
  "io-smtp",
  "io-webdav",
- "jiff",
+ "jiff 1.0.0",
  "jni",
  "libc",
  "log",
@@ -1129,9 +1165,9 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rusqlite"
-version = "0.41.1"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
@@ -1434,9 +1470,9 @@ checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -1462,9 +1498,9 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vcard-rs"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4e9d3a6221632badbdc1b7fa9bb8518386ff0b5dfd12eacfcbcec88db38884d"
+checksum = "7e0bf98fed3a46522c7893facb4f2b133945e829f4965a2afecb0207b255eaee"
 dependencies = [
  "memchr",
  "serde_json",

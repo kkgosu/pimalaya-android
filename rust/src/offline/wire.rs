@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use io_pimdir::{
     change::{PimdirChange, PimdirChangeKind, PimdirDropReason, PimdirWriteOp},
+    codec,
     collection::{PimdirCheckpoint, PimdirCursor, PimdirScope},
     mutate::{PimdirMutateError, PimdirMutateReport, PimdirMutation},
     object::{PimdirHash, PimdirHeldObject, PimdirObject},
@@ -103,6 +104,10 @@ pub struct PlacementJson {
     base: Option<BaseJson>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<OriginJson>,
+    /// The id the source's server gives the member's content (SYNC §4,
+    /// `bindings.server_object_id`), absent where it states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_object_id: Option<String>,
     /// A message's `Date` (Annex A.1), on a load carrying no summary.
     ///
     /// What the engine tells a round's scope by (SYNC §5); read only.
@@ -116,12 +121,23 @@ pub struct PlacementJson {
     /// A message's sender's address (Annex A.1), on the same terms.
     #[serde(default, skip_serializing)]
     sender: Option<String>,
+    /// What a message's held body told (Annex A.1): its size, on a load
+    /// carrying no summary, which a listing never restates over a held
+    /// body (SYNC §6); read only.
+    #[serde(default, skip_serializing)]
+    size: Option<u64>,
+    /// Whether that body has an attachment, on the same terms.
+    #[serde(default, skip_serializing)]
+    attachment: Option<bool>,
+    /// The UID that body invites to, on the same terms.
+    #[serde(default, skip_serializing)]
+    invitation: Option<String>,
 }
 
 impl From<PlacementJson> for PimdirPlacement {
     fn from(wire: PlacementJson) -> Self {
-        // NOTE: a summary of the date, subject and sender alone, which the
-        // driver never writes back (`Dated`).
+        // NOTE: a summary of the date, subject and sender and what the body
+        // told alone, which the driver never writes back (`Dated`).
         let date = wire.date.filter(|date| !date.is_empty());
         let summary = match (wire.summary, date, wire.subject) {
             (Some(summary), _, _) => Some(summary.into()),
@@ -130,6 +146,9 @@ impl From<PlacementJson> for PimdirPlacement {
                 date,
                 subject: subject.unwrap_or_default(),
                 sender: wire.sender,
+                size: wire.size,
+                attachment: wire.attachment,
+                invitation: wire.invitation,
                 ..Default::default()
             })),
         };
@@ -147,6 +166,7 @@ impl From<PlacementJson> for PimdirPlacement {
             conflict_object: wire.conflict_object.map(PimdirHash),
             base: wire.base.map(PimdirBase::from),
             origin: wire.origin.map(PimdirOrigin::from),
+            server_object_id: wire.server_object_id,
         }
     }
 }
@@ -170,9 +190,13 @@ impl From<&PimdirPlacement> for PlacementJson {
                 .map(|hash| hash.as_str().into()),
             base: placement.base.as_ref().map(BaseJson::from),
             origin: placement.origin.as_ref().map(OriginJson::from),
+            server_object_id: placement.server_object_id.clone(),
             date: None,
             subject: None,
             sender: None,
+            size: None,
+            attachment: None,
+            invitation: None,
         }
     }
 }
@@ -226,6 +250,28 @@ fn flags_from(flags: Option<Vec<String>>) -> PimdirFlags {
         Some(flags) => PimdirFlags::from_iter(flags),
         None => PimdirFlags::Unknown,
     }
+}
+
+/// A flag set's two columns (STORAGE §13): its system flags as the
+/// `marks` bits and every other flag as the `keywords` text, as io-pimdir
+/// writes them (`codec::marks_to_int`, `codec::keywords_to_text`).
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct FlagColumnsJson {
+    pub marks: i64,
+    pub keywords: String,
+}
+
+/// The columns a whole flag set is written as, a flag the store cannot
+/// hold (empty, a space or a byte outside printable ASCII) refused.
+pub fn flag_columns(flags: Vec<String>) -> Result<FlagColumnsJson, String> {
+    if let Some(flag) = flags.iter().find(|flag| !codec::is_flag(flag)) {
+        return Err(format!("a flag the store cannot hold: {flag:?}"));
+    }
+    let flags = PimdirFlags::from_iter(flags);
+    Ok(FlagColumnsJson {
+        marks: codec::marks_to_int(&flags),
+        keywords: codec::keywords_to_text(&flags),
+    })
 }
 
 /// A pending create's content source on the JSON wire, both directions.
@@ -382,6 +428,22 @@ pub enum WriteOpJson {
         collection: String,
         handle: String,
     },
+    /// Lands a relocation's destination create on the handle the relocation
+    /// stated (pimdir SYNC §4): the provisional binding moves to `landed`,
+    /// based on the item's flags and body and `revision`, unless the source
+    /// binds `landed` there already, which records the create delivered.
+    LandPlacement {
+        collection: String,
+        handle: String,
+        landed: String,
+        /// The flags the relocated member carries, left out when unknown.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        flags: Option<Vec<String>>,
+        /// Absent for mail, and left out then: org.json reads a JSON null
+        /// as the text "null".
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+    },
     /// Records the refusal of the change keyed `key` pushed for the binding
     /// under `handle` (pimdir SYNC §4, §5), `reason` scrubbed of
     /// credentials (STORAGE §18), after the batch's upserts and stamps.
@@ -486,6 +548,19 @@ impl From<&PimdirWriteOp> for WriteOpJson {
             PimdirWriteOp::DeliverPlacement { collection, handle } => Self::DeliverPlacement {
                 collection: collection.as_str().into(),
                 handle: handle.as_str().into(),
+            },
+            PimdirWriteOp::LandPlacement {
+                collection,
+                handle,
+                landed,
+                flags,
+                revision,
+            } => Self::LandPlacement {
+                collection: collection.as_str().into(),
+                handle: handle.as_str().into(),
+                landed: landed.as_str().into(),
+                flags: flags_json(flags),
+                revision: revision.clone(),
             },
             PimdirWriteOp::RefusePlacement {
                 collection,
@@ -746,6 +821,9 @@ pub enum MutationJson {
         /// Whether the placement's source syncs `target` (SYNC §7).
         #[serde(default)]
         syncs_target: bool,
+        /// Whether any source syncs `target`: none refuses the move,
+        /// `target-unsynced` (SYNC §7).
+        target_synced: bool,
     },
     /// A copy into `target`, the source kept.
     Copy {
@@ -754,6 +832,9 @@ pub enum MutationJson {
         /// Whether the placement's source syncs `target` (SYNC §7).
         #[serde(default)]
         syncs_target: bool,
+        /// Whether any source syncs `target`: none refuses the copy,
+        /// `target-unsynced` (SYNC §7).
+        target_synced: bool,
     },
     Edit {
         handle: String,
@@ -805,6 +886,15 @@ impl MutationJson {
         match self {
             Self::Move { syncs_target, .. } | Self::Copy { syncs_target, .. } => *syncs_target,
             _ => false,
+        }
+    }
+
+    /// Whether any source syncs a copy's or a move's target, `true` for
+    /// every other mutation.
+    pub fn target_synced(&self) -> bool {
+        match self {
+            Self::Move { target_synced, .. } | Self::Copy { target_synced, .. } => *target_synced,
+            _ => true,
         }
     }
 }
@@ -926,6 +1016,12 @@ pub struct LoadedJson {
     /// the store offers it of items other sources hold (SYNC §3, §9).
     #[serde(default)]
     pub offered: Vec<String>,
+    /// The loaded placements whose item holds a body another source folded
+    /// in since this source last agreed with it (`PimdirHub::folded`, SYNC
+    /// §5, §9): a change the source owes as propagation, never its own
+    /// edit. Absent, every such body reads as the source's own edit.
+    #[serde(default)]
+    pub folded: Vec<String>,
     /// The refusals standing on the source's bindings (`list_refusals`,
     /// SYNC §5), each held while the engine derives the change it names.
     #[serde(default)]
@@ -1023,6 +1119,10 @@ pub struct HeldObjectJson {
     date: Option<String>,
     #[serde(default)]
     sender: Option<String>,
+    /// The id the holder's binding of the asking source states (SYNC §6),
+    /// absent where it states none.
+    #[serde(default)]
+    server_object_id: Option<String>,
 }
 
 impl From<HeldObjectJson> for PimdirHeldObject {
@@ -1035,6 +1135,7 @@ impl From<HeldObjectJson> for PimdirHeldObject {
             subject: wire.subject,
             date: wire.date,
             sender: wire.sender,
+            server_object_id: wire.server_object_id,
         }
     }
 }
@@ -1129,18 +1230,33 @@ struct RemoteItemJson {
     summary: Option<SummaryJson>,
     #[serde(default)]
     sort_key: String,
+    /// The id the server gives the member's content (SYNC §4), absent where
+    /// the connector states none.
+    #[serde(default)]
+    server_object_id: Option<String>,
     #[serde(default)]
     hash: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    /// The body as base64 in place of a non-UTF-8 `body`: a DAV body kept
+    /// as its server sent it.
+    #[serde(default)]
+    body_base64: Option<String>,
 }
 
 impl From<RemoteItemJson> for PimdirRemoteItem {
     fn from(wire: RemoteItemJson) -> Self {
-        let body = match (wire.hash, wire.body) {
-            (Some(hash), Some(body)) => Some(PimdirFetchedBody::Inline {
+        let bytes = match (wire.body, wire.body_base64) {
+            (Some(body), _) => Some(body.into_bytes()),
+            (None, Some(encoded)) => unbase64(&encoded)
+                .inspect_err(|err| log::warn!("unreadable body of {}: {err}", wire.handle))
+                .ok(),
+            (None, None) => None,
+        };
+        let body = match (wire.hash, bytes) {
+            (Some(hash), Some(bytes)) => Some(PimdirFetchedBody::Inline {
                 hash: PimdirHash(hash),
-                bytes: body.into_bytes(),
+                bytes,
             }),
             _ => None,
         };
@@ -1151,6 +1267,7 @@ impl From<RemoteItemJson> for PimdirRemoteItem {
                 summary: wire.summary.map(Into::into),
                 sort_key: wire.sort_key.into(),
                 body,
+                server_object_id: wire.server_object_id,
             },
             handle: PimdirHandle(wire.handle),
             flags: PimdirFlags::from_iter(wire.flags),
@@ -1228,6 +1345,9 @@ pub enum YieldJson<'a> {
         selection: LoadSelectionJson<'a>,
     },
     Lookup {
+        /// The collection the run last loaded, absent when it loaded none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        collection: Option<&'a str>,
         links: Vec<&'a str>,
     },
     Write {
@@ -1296,6 +1416,14 @@ pub struct WrittenJson {
     /// The bodies a policy did not adopt, each kept as a retained item.
     #[serde(default)]
     pub overruled: Vec<OverruledJson>,
+    /// The handles whose upsert's body became the item's over the one it
+    /// held, which a policy kept (SYNC §9): a pull to report.
+    #[serde(default)]
+    pub adopted: Vec<String>,
+    /// The handles whose upsert's body a policy kept apart, the item
+    /// keeping its own (SYNC §9): no pull to report.
+    #[serde(default)]
+    pub refused: Vec<String>,
 }
 
 /// A body kept as a retained item, and the handle whose write kept it.
@@ -1507,7 +1635,40 @@ pub mod tests {
     };
     use serde_json::from_str;
 
-    use crate::offline::wire::{MutationJson, RoundJson, SnapshotJson, WriteOpJson};
+    use crate::offline::wire::{
+        FlagColumnsJson, MutationJson, RoundJson, SnapshotJson, WriteOpJson, flag_columns,
+    };
+
+    /// A set's system flags are its bits by their exact bytes, and every
+    /// other flag, `\seen` among them, a keyword, sorted bytewise and held
+    /// once.
+    #[test]
+    fn a_flag_set_is_its_marks_and_its_keywords() {
+        let flags = [
+            "work",
+            "\\Seen",
+            "$Forwarded",
+            "\\seen",
+            "work",
+            "\\Flagged",
+        ];
+        assert_eq!(
+            flag_columns(flags.iter().map(|flag| flag.to_string()).collect()),
+            Ok(FlagColumnsJson {
+                marks: 5,
+                keywords: "$Forwarded \\seen work".into(),
+            })
+        );
+        assert_eq!(
+            flag_columns(Vec::new()),
+            Ok(FlagColumnsJson {
+                marks: 0,
+                keywords: String::new(),
+            })
+        );
+        assert!(flag_columns(vec!["two words".into()]).is_err());
+        assert!(flag_columns(vec![String::new()]).is_err());
+    }
 
     /// A connector's JSON page as the engine reads it.
     pub fn enumerated(reply: &str) -> PimdirEnumerated {
@@ -1523,7 +1684,9 @@ pub mod tests {
     #[test]
     fn a_move_names_its_target() {
         assert_eq!(
-            mutation(r#"{"op": "move", "handle": "42", "target": "a/Trash"}"#),
+            mutation(
+                r#"{"op": "move", "handle": "42", "target": "a/Trash", "targetSynced": true}"#
+            ),
             PimdirMutation::Move {
                 handle: PimdirHandle("42".into()),
                 target: PimdirCollectionId("a/Trash".into()),
@@ -1534,7 +1697,9 @@ pub mod tests {
     #[test]
     fn a_copy_names_its_target() {
         assert_eq!(
-            mutation(r#"{"op": "copy", "handle": "42", "target": "a/Archive"}"#),
+            mutation(
+                r#"{"op": "copy", "handle": "42", "target": "a/Archive", "targetSynced": true}"#
+            ),
             PimdirMutation::Copy {
                 handle: PimdirHandle("42".into()),
                 target: PimdirCollectionId("a/Archive".into()),
@@ -1593,6 +1758,23 @@ pub mod tests {
         assert!(snapshot.last);
         assert_eq!(snapshot.items[0].meta.link_id.as_str(), "a.ics");
         assert_eq!(snapshot.items[0].meta.body, None);
+    }
+
+    #[test]
+    fn a_listed_body_that_is_not_utf8_crosses_as_its_bytes() {
+        let PimdirEnumerated::Page(snapshot) = page(
+            r#"{"items": [{"handle": "a.ics", "linkId": "a", "hash": "h",
+                "bodyBase64": "/wBh"}], "complete": true}"#,
+        ) else {
+            panic!("a page");
+        };
+        let Some(io_pimdir::remote::PimdirFetchedBody::Inline { hash, bytes }) =
+            &snapshot.items[0].meta.body
+        else {
+            panic!("no body: {:?}", snapshot.items[0].meta.body);
+        };
+        assert_eq!(hash.0, "h");
+        assert_eq!(bytes, &[0xff, 0x00, 0x61]);
     }
 
     #[test]

@@ -72,8 +72,13 @@ pub struct Card {
     pub uri: String,
     /// Entity tag guarding concurrent updates, when the server sent one.
     pub etag: Option<String>,
-    /// Raw vCard text.
+    /// The vCard as text, read lossily where its bytes are not UTF-8.
     pub vcard: String,
+    /// The bytes the server sent, as base64, where they are not UTF-8: what
+    /// the store keeps and hashes (pimdir STORAGE §5), `vcard` being only
+    /// what the phone is shown.
+    #[serde(rename = "vcardBase64", skip_serializing_if = "Option::is_none")]
+    pub vcard_base64: Option<String>,
     /// Ids of the addressbooks the card is a member of.
     ///
     /// Set where cards are account-level with m:n memberships (JMAP book
@@ -243,7 +248,8 @@ impl<H: Host> Contacts<'_, H> {
     ///
     /// No cursor runs the initial round: the complete member set and the
     /// next cursor. A rejected cursor, or a DAV server without
-    /// sync-collection, re-runs one; the delta says whether it is complete.
+    /// sync-collection, re-runs one; the delta says whether it is complete,
+    /// never a DAV listing the server cut short ([`Webdav::sync_collection`]).
     pub fn sync_cards(
         &mut self,
         addressbook_url: &str,
@@ -252,11 +258,12 @@ impl<H: Host> Contacts<'_, H> {
         // NOTE: a JMAP initial round is paged, and only it knows whether
         // its listing reached the end; its deltas are never complete.
         let paged = self.account.backend == Backend::Jmap;
+        let dav = self.account.backend == Backend::Carddav;
         let delta = self.sync_cards_round(addressbook_url, cursor)?;
 
         if let Some(mut delta) = delta {
             if !paged {
-                delta.complete = cursor.is_none();
+                delta.complete = cursor.is_none() && (!dav || delta.complete);
             }
             return Ok(delta);
         }
@@ -267,7 +274,7 @@ impl<H: Host> Contacts<'_, H> {
         match self.sync_cards_round(addressbook_url, None)? {
             Some(mut delta) => {
                 if !paged {
-                    delta.complete = true;
+                    delta.complete = !dav || delta.complete;
                 }
                 Ok(delta)
             }
@@ -396,8 +403,9 @@ impl<H: Host> Contacts<'_, H> {
     /// Updates the card in the addressbook collection, with its new ETag.
     ///
     /// The base vCard trims patches to the changed fields (CardDAV PUTs
-    /// the full vCard). The ETag guards CardDAV and Google; Graph and JMAP
-    /// carry no guard (last-write-wins).
+    /// the full vCard). The ETag guards CardDAV and Google, and Graph by its
+    /// changeKey read first. A JMAP update is only pushed in a round
+    /// ([`Self::push_cards`]), guarded by the state its listing read.
     pub fn update_card(
         &mut self,
         addressbook_url: &str,
@@ -420,6 +428,7 @@ impl<H: Host> Contacts<'_, H> {
                     uri: key,
                     etag,
                     vcard: card.vcard.to_string(),
+                    vcard_base64: None,
                     books: Vec::new(),
                 })
             }
@@ -427,16 +436,11 @@ impl<H: Host> Contacts<'_, H> {
                 client: self.client,
                 token: account.auth.secret(),
             }
-            .update_card(&key, card.vcard, card.base_vcard),
-            Backend::Jmap => {
-                let session_url = account::jmap_session_url(account.base_url)?;
-                Jmap {
-                    client: self.client,
-                    session_url,
-                    auth: account.auth,
-                }
-                .update_card(&key, card.vcard, card.base_vcard)
-            }
+            .update_card(&key, card.vcard, card.base_vcard, card.etag),
+            Backend::Jmap => Err(format!(
+                "JMAP contact {key} is updated in a round guarded by its listing's state"
+            )
+            .into()),
             Backend::Google => Gpeople {
                 client: self.client,
                 token: account.auth.secret(),
@@ -578,7 +582,9 @@ impl<H: Host> Contacts<'_, H> {
     }
 }
 
-/// A sync-collection delta as a [`CardDelta`], hrefs as resource names.
+/// A sync-collection delta as a [`CardDelta`], hrefs as resource names,
+/// complete as far as the listing goes unless the server cut it short or
+/// refused a member row.
 ///
 /// The collection's own href, when a server lists it, yields an empty
 /// name and is skipped.
@@ -593,6 +599,7 @@ fn into_card_delta(delta: WebdavSyncDelta) -> CardDelta {
                 uri,
                 etag: change.etag,
                 vcard: String::new(),
+                vcard_base64: None,
                 books: Vec::new(),
             })
         })
@@ -607,6 +614,65 @@ fn into_card_delta(delta: WebdavSyncDelta) -> CardDelta {
         changed,
         vanished,
         token: delta.sync_token,
-        complete: false,
+        complete: !delta.truncated && delta.unreadable.is_empty(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        account::{Account, Backend},
+        client::{
+            Auth, Client,
+            webdav::tests::{cutting, refusing},
+        },
+        contact::Contacts,
+    };
+
+    /// A first round the server cut short is no complete listing, so the
+    /// engine retires no card it did not list (RFC 6578 section 3.6).
+    #[test]
+    fn a_first_round_cut_short_is_not_complete() {
+        let mut reports = 0;
+        let mut client = Client::new(cutting(&mut reports));
+        let account = Account {
+            base_url: "https://dav.example.com/",
+            backend: Backend::Carddav,
+            auth: Auth::Bearer("token"),
+            zone: "",
+        };
+
+        let delta = Contacts {
+            client: &mut client,
+            account: &account,
+        }
+        .sync_cards("https://dav.example.com/book/", None)
+        .unwrap();
+
+        assert!(!delta.complete, "nothing is retired by absence");
+        assert_eq!(delta.changed.len(), 1);
+    }
+
+    /// A first round holding a card the server refused (a `403` row) is
+    /// no complete listing, so the engine does not retire that card.
+    #[test]
+    fn a_first_round_with_a_refused_card_is_not_complete() {
+        let mut client = Client::new(refusing());
+        let account = Account {
+            base_url: "https://dav.example.com/",
+            backend: Backend::Carddav,
+            auth: Auth::Bearer("token"),
+            zone: "",
+        };
+
+        let delta = Contacts {
+            client: &mut client,
+            account: &account,
+        }
+        .sync_cards("https://dav.example.com/book/", None)
+        .unwrap();
+
+        assert!(!delta.complete, "the refused card is not retired");
+        assert_eq!(delta.changed.len(), 1);
     }
 }

@@ -198,6 +198,33 @@ public class PimdirDbTest {
     }
 
     /**
+     * A body no array holds is refused by a whole read with an IOException,
+     * the one its callers catch, rather than an OutOfMemoryError ending the
+     * worker; the file stays where it is, not taken for a failing one.
+     */
+    @Test
+    public void aBodyPastWhatAnArrayHoldsIsRefusedWhole() throws IOException {
+        PimdirBlobs blobs = new PimdirBlobs(store.blobs());
+        String hash = PimdirHash.of(new byte[] {1});
+        File path = blobs.pathOf(hash);
+        assertTrue(path.getParentFile().mkdirs());
+        // NOTE: sparse, so it holds no disk.
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(path, "rw")) {
+            file.setLength(PimdirBlobs.WHOLE_MAX + 1);
+        }
+
+        try {
+            blobs.get(hash);
+            throw new AssertionError("read whole");
+        } catch (IOException refused) {
+            assertTrue(refused.getMessage(), refused.getMessage().contains("too large"));
+        } finally {
+            assertTrue("left in place", blobs.has(hash));
+            assertTrue(path.delete());
+        }
+    }
+
+    /**
      * A write finding its name held keeps the file there only once it checks
      * against the name (STORAGE §5): other bytes, a part a crashed copy left
      * and a link are moved into quarantine/ (§7), never unlinked, and the body
@@ -326,10 +353,12 @@ public class PimdirDbTest {
         seed("home/Contacts", "home", "text/vcard", "uid-alice", 1);
         db.execSQL("INSERT INTO objects(hash, size, refcount) VALUES(?, 3, 2)",
                 new Object[] {hash});
-        db.execSQL("UPDATE items SET object_hash = ?", new Object[] {hash});
+        db.execSQL(
+                "UPDATE items SET object = (SELECT id FROM objects WHERE hash = ?)",
+                new Object[] {hash});
 
         try (Cursor cursor =
-                db.rawQuery("SELECT count(*), count(DISTINCT object_hash) FROM items", null)) {
+                db.rawQuery("SELECT count(*), count(DISTINCT object) FROM items", null)) {
             assertTrue(cursor.moveToFirst());
             assertEquals(2, cursor.getInt(0));
             assertEquals(1, cursor.getInt(1));
@@ -438,6 +467,42 @@ public class PimdirDbTest {
         }
     }
 
+    /**
+     * A writer the compiled pragma left below FULL is read back and set
+     * again, run outside a transaction (STORAGE §4.1).
+     */
+    @Test
+    public void aWriterLeftBelowFullIsSetAgain() {
+        store.close();
+        ShadowSQLiteConnection.setDefaultSyncMode("NORMAL");
+        ShadowHostSqliteConnection.ignoreSynchronousFull(1);
+        store = new PimdirDb(RuntimeEnvironment.getApplication());
+        db = store.getWritableDatabase();
+        db.beginTransaction();
+        try {
+            assertEquals("FULL", 2, pragma("PRAGMA synchronous"));
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    /** A writer that never syncs at FULL is refused, never opened below it. */
+    @Test
+    public void aWriterThatNeverSyncsAtFullIsRefused() {
+        store.close();
+        ShadowSQLiteConnection.setDefaultSyncMode("NORMAL");
+        ShadowHostSqliteConnection.ignoreSynchronousFull(Integer.MAX_VALUE);
+        store = new PimdirDb(RuntimeEnvironment.getApplication());
+        try {
+            store.getWritableDatabase();
+            throw new AssertionError("opened below FULL");
+        } catch (IllegalStateException refused) {
+            assertTrue(refused.getMessage(), refused.getMessage().contains("below FULL"));
+        } finally {
+            ShadowHostSqliteConnection.ignoreSynchronousFull(0);
+        }
+    }
+
     private long pragma(String sql) {
         try (Cursor cursor = db.rawQuery(sql, null)) {
             assertTrue(cursor.moveToFirst());
@@ -450,14 +515,14 @@ public class PimdirDbTest {
      * §4.2, §4.5), and opens again.
      */
     @Test
-    public void aFreshStoreNamesItsDraftAndItsIdentity() {
+    public void aFreshStoreNamesItsVersionAndItsIdentity() {
         try (Cursor cursor =
                 db.rawQuery(
                         "SELECT format_version, store_id, incarnation, derivation, sync_version,"
                                 + " read_version, produce_version FROM store_meta",
                         null)) {
             assertTrue(cursor.moveToFirst());
-            assertEquals("storage-draft-13", cursor.getString(0));
+            assertEquals("storage-v1", cursor.getString(0));
             assertTrue(cursor.getString(1), cursor.getString(1).matches("[0-9a-f]{32}"));
             assertEquals(1, cursor.getInt(2));
             assertEquals(PimdirSql.identity().optLong("derivation"), cursor.getLong(3));
@@ -567,8 +632,8 @@ public class PimdirDbTest {
         canonical.execSQL(
                 "INSERT INTO items(collection, link_id, seq, level) VALUES('INBOX', 'm1', 1, 1)");
         canonical.execSQL(
-                "INSERT INTO mail_summary(item, subject, invitation)"
-                        + " SELECT id, 'one', 'e1' FROM items"
+                "INSERT INTO summary(item, component, title, invitation)"
+                        + " SELECT id, 'mail', 'one', 'e1' FROM items"
                         + " WHERE collection = 'INBOX' AND link_id = 'm1'");
         canonical.setVersion(PimdirSql.version());
         canonical.close();
@@ -579,10 +644,12 @@ public class PimdirDbTest {
         db = store.getWritableDatabase();
         PimdirDb.exec(
                 db,
-                "UPSERT_MAIL_SUMMARY",
-                PimdirSql.values("collection", "INBOX", "link_id", "m1", "subject", "two"));
+                "UPSERT_SUMMARY",
+                PimdirSql.values(
+                        "collection", "INBOX", "link_id", "m1", "component", "mail",
+                        "title", "two"));
         try (Cursor cursor =
-                db.rawQuery("SELECT subject, invitation FROM mail_summary", null)) {
+                db.rawQuery("SELECT title, invitation FROM summary", null)) {
             assertTrue(cursor.moveToFirst());
             assertEquals("two", cursor.getString(0));
             assertEquals("an unknown invitation keeps the known one", "e1", cursor.getString(1));

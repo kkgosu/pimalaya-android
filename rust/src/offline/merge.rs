@@ -8,16 +8,22 @@
 //! them, and what the hub settled read back (the body the item keeps, its
 //! conflict, the binding's `shared_object`).
 //!
-//! Only whether the upsert recorded a divergence (`Written.conflicted`)
-//! is read off the three facts here: io-pimdir keeps the hub's record of
-//! it to the crate.
+//! Whether the upsert recorded a divergence (`Written.conflicted`), the
+//! body a policy did not adopt (`Written.overruled`) and whether the item
+//! adopted a body nobody summarized are the hub's own
+//! verdict, [`PimdirHubItem::reconcile`] run on a copy of the item as
+//! `PimdirHub::absorb` runs it: not for a tombstone, nor for a person's
+//! settle of a conflicted item.
 
 use std::collections::BTreeMap;
 
 use io_pimdir::{
     change::PimdirWriteOp,
     codec::conflict_from_str,
-    hub::{PimdirBinding, PimdirHub, PimdirHubConflict, PimdirHubItem, PimdirSourceId},
+    hub::{
+        PimdirBinding, PimdirHub, PimdirHubItem, PimdirHubLoserSide, PimdirHubVerdict,
+        PimdirSourceId,
+    },
     object::PimdirHash,
     placement::{
         PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement,
@@ -81,6 +87,9 @@ struct HeldBindingJson {
     conflict_object: Option<String>,
     #[serde(default)]
     shared_object: Option<String>,
+    /// The id the source's server gives the member's content (SYNC §4).
+    #[serde(default)]
+    server_object_id: Option<String>,
 }
 
 /// What the merge settled: the item's body and conflict, and the
@@ -105,6 +114,24 @@ pub struct MergedJson {
     /// The item kept its own body over the upsert's, so its summary and
     /// sort key stay.
     pub kept_shared: bool,
+    /// The item adopted a body whose summary it does not hold, for the
+    /// owner to derive its summary and sort key from (Annex A.2).
+    pub unsummarized: bool,
+    /// The body a policy did not adopt, for the owner to keep as a
+    /// retained item (SYNC §9, STORAGE §11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<LostJson>,
+}
+
+/// A body a policy did not adopt, and which one it was: `shared`, the
+/// item's own; `incoming`, the upsert's; `diverging`, the one the item's
+/// conflict recorded, which a fill settles.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct LostJson {
+    /// The body.
+    pub object: String,
+    /// Which one it was.
+    pub side: &'static str,
 }
 
 /// Absorbs one upsert into the item it names by io-pimdir's hub.
@@ -142,9 +169,15 @@ pub fn merge(input: MergeJson) -> MergedJson {
     if let Some(item) = &before {
         hub.items.insert(link.clone(), item.clone());
     }
-    let diverged = before
-        .as_ref()
-        .is_some_and(|item| diverges(item, &source, &placement, policy));
+    let settled = input.settling
+        && placement.object.is_some()
+        && before.as_ref().is_some_and(|item| item.conflicted);
+    let verdict = match &before {
+        Some(item) if placement.status != PimdirStatus::Tombstone && !settled => {
+            item.clone().reconcile(&source, &placement, policy)
+        }
+        _ => PimdirHubVerdict::default(),
+    };
 
     let mut ops = Vec::with_capacity(3);
     if input.overruling {
@@ -175,10 +208,17 @@ pub fn merge(input: MergeJson) -> MergedJson {
         conflicted: after.conflicted,
         conflict_object: after.conflict_object.as_ref().map(|hash| hash.0.clone()),
         shared_object: shared_object.map(|hash| hash.0),
-        // NOTE: a divergence leaves the item conflicted, and a settle the
-        // hub made of the upsert records none whatever the facts read.
-        diverged: diverged && after.conflicted,
+        diverged: verdict.diverged,
         kept_shared: before.is_some() && after.object != incoming,
+        unsummarized: verdict.unsummarized,
+        lost: verdict.lost.map(|lost| LostJson {
+            object: lost.object.0,
+            side: match lost.side {
+                PimdirHubLoserSide::Shared => "shared",
+                PimdirHubLoserSide::Incoming => "incoming",
+                PimdirHubLoserSide::Diverging => "diverging",
+            },
+        }),
     }
 }
 
@@ -191,52 +231,8 @@ fn binding(held: HeldBindingJson) -> PimdirBinding {
         conflict_revision: held.conflict_revision,
         conflict_object: held.conflict_object.map(PimdirHash),
         shared_object: held.shared_object.map(PimdirHash),
+        server_object_id: held.server_object_id,
     }
-}
-
-/// Whether absorbing `placement` records a divergence on `item`, the
-/// condition under which io-pimdir's hub reports the upsert's handle in
-/// `Written.conflicted` (`PimdirHub::reconcile_content`), read before the
-/// upsert applies: a mutable kind, no fill of an emptied item, and the
-/// three facts (the source changed, the item changed, the two disagree),
-/// recorded as `manual` records one when a body is unread or the policy
-/// is `manual`.
-fn diverges(
-    item: &PimdirHubItem,
-    source: &PimdirSourceId,
-    placement: &PimdirPlacement,
-    policy: PimdirHubConflict,
-) -> bool {
-    if placement.status == PimdirStatus::Tombstone {
-        return false;
-    }
-    let binding = item.sources.get(source);
-    let prev = binding
-        .and_then(|b| b.base.as_ref())
-        .and_then(|b| b.object.clone());
-    let agreed = binding
-        .and_then(|b| b.shared_object.clone())
-        .or_else(|| prev.clone());
-    let shared = item.object.clone();
-    let incoming = placement.object.clone();
-
-    let mutable = item
-        .sources
-        .values()
-        .filter_map(|b| b.base.as_ref())
-        .chain(placement.base.as_ref())
-        .any(|base| base.revision.is_some());
-    if !mutable || (incoming.is_some() && shared.is_none() && prev.is_none()) {
-        return false;
-    }
-    let resolving = binding.is_some_and(|binding| binding.conflicted)
-        && placement.status != PimdirStatus::Conflict;
-    let source_edited = incoming != prev || resolving;
-    let hub_moved = shared != agreed;
-    let body_changed = incoming != shared;
-    let unread = incoming.is_none() || shared.is_none();
-
-    source_edited && hub_moved && body_changed && (unread || policy == PimdirHubConflict::Manual)
 }
 
 #[cfg(test)]
@@ -307,6 +303,8 @@ mod tests {
                 shared_object: Some("b1".into()),
                 diverged: true,
                 kept_shared: true,
+                unsummarized: false,
+                lost: None,
             }
         );
     }

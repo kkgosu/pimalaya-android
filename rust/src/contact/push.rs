@@ -30,6 +30,13 @@ pub struct PushChange {
     /// Book ids a books op removes the card from.
     #[serde(default)]
     pub remove: Vec<String>,
+    /// The account state the listing read the card at, guarding a JMAP
+    /// update: a card changed on the server since is not written over.
+    pub since: Option<String>,
+    /// The revision the card was last read at, guarding a Graph update (its
+    /// changeKey): a contact changed on the server since is not written
+    /// over.
+    pub if_match: Option<String>,
 }
 
 /// One change's outcome of a batched push round.
@@ -52,6 +59,10 @@ pub struct PushOutcome {
     /// logging only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether the server refused the change as it stands (pimdir SYNC
+    /// §4), which the driver answers refused rather than pushing again.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// A required field of a push change, named in the error when absent.
@@ -65,12 +76,14 @@ pub fn required<'a>(
         .ok_or_else(|| format!("Push {op} change is missing its {name}").into())
 }
 
-/// One rejected push outcome carrying what the server objected.
-pub fn rejected(reference: String, error: String) -> PushOutcome {
+/// One rejected push outcome carrying what the server objected, and
+/// whether it refused the change as it stands.
+pub fn rejected(reference: String, error: String, refused: bool) -> PushOutcome {
     PushOutcome {
         reference,
         accepted: false,
         error: Some(error),
+        refused,
         ..Default::default()
     }
 }

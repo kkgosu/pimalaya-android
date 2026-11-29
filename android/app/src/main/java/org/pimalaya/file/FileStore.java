@@ -234,6 +234,19 @@ public final class FileStore {
     }
 
     /** A message's attached files, in document order, from its references. */
+    /**
+     * Whether a message's key is another message's in its account (STORAGE
+     * §14.3, {@code key_of_another_message}): its stand-ins are then the
+     * other one's, never its own.
+     */
+    public boolean keyOfAnotherMessage(String accountId, String mailbox, String messageLinkId) {
+        Map<String, Object> message = new HashMap<>();
+        message.put("account", accountId);
+        message.put("collection", mailbox);
+        message.put("link_id", messageLinkId);
+        return text(items.readable(), "KEY_OF_ANOTHER_MESSAGE", message) != null;
+    }
+
     public List<StoredFile> attachments(String accountId, String messageLinkId) {
         Map<String, Object> values = new HashMap<>();
         values.put("account", accountId);
@@ -424,7 +437,12 @@ public final class FileStore {
      * <p>Null when it holds none or its blob is gone.
      */
     public java.io.File saved(StoredFile file) {
-        return items.blobFile(file.objectHash);
+        // NOTE: served only once its bytes hash to its name (STORAGE §7):
+        // a blob failing it goes to quarantine and serves nothing, the
+        // caller writing the part out of its message instead.
+        return file.objectHash != null && items.verified(file.objectHash)
+                ? items.blobFile(file.objectHash)
+                : null;
     }
 
     /** The device's folders, by name. */
@@ -678,6 +696,7 @@ public final class FileStore {
         values.put("conflicted", 0);
         // NOTE: a file holds no flag, so no system flag bit (STORAGE §13).
         values.put("marks", 0);
+        values.put("keywords", "");
         exec(db, "INSERT_ITEM", values);
     }
 
@@ -699,22 +718,12 @@ public final class FileStore {
     }
 
     /**
-     * One placement's {@code file_summary} row.
-     *
-     * <p>As {@link PimdirSummary#write} takes it: a null value is left out,
-     * which binds NULL.
+     * One placement's file summary row (Annex A.7), as {@link
+     * PimdirSummary#write} takes it: a null value is left out, which binds
+     * NULL.
      */
     private static JSONObject summary(String name, String mediaType, long size, String part) {
-        try {
-            JSONObject row = new JSONObject();
-            row.put("name", name);
-            row.put("media_type", mediaType);
-            row.put("size", size);
-            row.put("part", part);
-            return new JSONObject().put("file", row);
-        } catch (JSONException error) {
-            throw new IllegalStateException(error);
-        }
+        return PimdirSummary.file(name, mediaType, size, part);
     }
 
     private static void exec(SQLiteDatabase db, String name, Map<String, Object> values) {

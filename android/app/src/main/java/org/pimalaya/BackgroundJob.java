@@ -13,6 +13,7 @@ import java.util.List;
 import org.pimalaya.account.SecureStore;
 import org.pimalaya.calendar.EventStore;
 import org.pimalaya.client.Clients;
+import org.pimalaya.client.Transport;
 import org.pimalaya.contact.CardStore;
 import org.pimalaya.mail.MailStore;
 import org.pimalaya.pimdir.PimdirDb;
@@ -34,6 +35,7 @@ public class BackgroundJob extends JobService {
 
     @Override
     public boolean onStartJob(JobParameters params) {
+        begin();
         new Thread(
                         () -> {
                             try {
@@ -41,6 +43,8 @@ public class BackgroundJob extends JobService {
                             } catch (Exception error) {
                                 Log.w("pimalaya", "background check failed", error);
                             } finally {
+                                // NOTE: the stop cut this run's waits alone.
+                                Transport.allowWaits();
                                 jobFinished(params, false);
                             }
                         },
@@ -49,9 +53,28 @@ public class BackgroundJob extends JobService {
         return true;
     }
 
+    /**
+     * Readies a run: the system may reuse this instance after a stop, and a
+     * stop landing between the last run's end and its {@code jobFinished}
+     * left the waits cut, so neither outlives the run it was meant for.
+     */
+    void begin() {
+        stopped = false;
+        Transport.allowWaits();
+    }
+
+    /** Whether the system told this run to stop. */
+    boolean stopped() {
+        return stopped;
+    }
+
     @Override
     public boolean onStopJob(JobParameters params) {
         stopped = true;
+        // NOTE: every thread of the run, pool workers included, gives up a
+        // throttled server's wait at once; nothing is interrupted, so no
+        // write in progress is cut.
+        Transport.stopWaits();
         return false;
     }
 

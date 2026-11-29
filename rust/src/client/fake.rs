@@ -8,8 +8,8 @@
 //! [`FakeServer::requests`]. Use `https` URLs: a credential never goes out
 //! over plain `http`.
 //!
-//! It also holds the fixtures the backend tests share: a store answering a
-//! mail step's `held` ([`holding`]) and a JMAP session ([`jmap_session`]).
+//! It also holds a fixture the backend tests share: a JMAP session
+//! ([`jmap_session`]).
 //!
 //! [`Client`]: crate::client::Client
 
@@ -81,6 +81,8 @@ pub struct FakeResponse {
     pub body: Vec<u8>,
     /// Whether the connection drops before any answer byte, as a reset.
     pub lost: bool,
+    /// Whether the connection drops after the head, before the body.
+    pub cut: bool,
 }
 
 impl FakeResponse {
@@ -92,6 +94,7 @@ impl FakeResponse {
             content_type: "application/json",
             body: serde_json::to_vec(body).unwrap(),
             lost: false,
+            cut: false,
         }
     }
 
@@ -103,6 +106,7 @@ impl FakeResponse {
             content_type: "text/plain",
             body: Vec::new(),
             lost: false,
+            cut: false,
         }
     }
 
@@ -111,6 +115,16 @@ impl FakeResponse {
         Self {
             lost: true,
             ..Self::empty(500)
+        }
+    }
+
+    /// A head answering `status` for a body of `length` bytes, the
+    /// connection dropping before any of it.
+    pub fn cut(status: u16, length: usize) -> Self {
+        Self {
+            body: vec![b' '; length],
+            cut: true,
+            ..Self::empty(status)
         }
     }
 
@@ -127,7 +141,9 @@ impl FakeResponse {
         ));
 
         let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(&self.body);
+        if !self.cut {
+            bytes.extend_from_slice(&self.body);
+        }
         bytes
     }
 }
@@ -198,22 +214,6 @@ impl<'a> BoxedServer<'a> {
     }
 }
 
-/// A store answering [`Client::held`](crate::client::Client::held) from `held`.
-pub fn holding(held: HashSet<String>) -> FakeStore {
-    Box::new(move |request| {
-        let request: Value = serde_json::from_str(request).unwrap();
-        assert_eq!(request["op"], "held");
-        let handles: Vec<&str> = request["handles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|handle| held.contains(*handle))
-            .collect();
-        json!({ "held": handles }).to_string()
-    })
-}
-
 /// A JMAP session resource (RFC 8620 section 2) serving `capabilities`.
 ///
 /// Its primary accounts are `primary`, its API at
@@ -272,9 +272,10 @@ impl<F: FnMut(&FakeRequest) -> FakeResponse> Host for FakeServer<F> {
         }
     }
 
-    fn sleep(&mut self, delay: Duration) {
+    fn sleep(&mut self, delay: Duration) -> Result<(), BridgeError> {
         self.slept.push(delay);
         self.now += delay;
+        Ok(())
     }
 
     fn now(&self) -> Timestamp {

@@ -8,6 +8,11 @@
     <string name="store_refused_title">Reinstall the app</string>
     <string name="store_refused_message">This version of the app cannot open the data an earlier version stored on this phone. Nothing in it has been read or changed. Uninstall the app without keeping its data, then install it again: it starts with a new store, and your accounts sync back from their servers. Anything not yet synced, such as a message still in the outbox, is lost with the old store.</string>
     <string name="store_refused_code">Reason: %1$s (%2$s)</string>
+    <!-- The same screen when a later version of the app wrote the store: an update opens it, nothing is deleted. -->
+    <string name="store_later_title">Update the app</string>
+    <string name="store_later_message">A later version of the app stored data on this phone that this version cannot open. Nothing in it has been read or changed. Install the latest version of the app: it opens the data as it is. Do not uninstall the app, which would delete the data.</string>
+    <string name="store_sync_refused_title">This phone cannot keep the data safely</string>
+    <string name="store_sync_refused_message">The app saves every change to this phone\'s storage at once, so that a crash or a power cut never loses one, and this phone\'s storage refused to work that way. The app does not open its data rather than risk losing changes. Nothing has been read or changed. Reinstalling the app does not help: please report this phone\'s model and the reason below.</string>
 
     <string name="new_account">New account</string>
     <string name="cancel_auth">Cancel</string>
@@ -67,6 +72,10 @@
     <string name="settings_notifications_label">Notifications</string>
     <string name="locked_details">Sender and subject on the lock screen</string>
     <string name="locked_details_note">Off, a locked phone only says how many messages arrived. On, it follows the phone\'s own setting.</string>
+    <string name="settings_privacy_label">Privacy</string>
+    <string name="hide_in_recents">Hide in recent apps</string>
+    <string name="hide_in_recents_note">Off, recent apps show the screen you left. On, they show a blank card.</string>
+    <string name="hide_in_recents_captures_note">Off, recent apps show the screen you left. On, they show a blank card, and screenshots and screen recordings of the app come out blank too.</string>
     <string name="week_start">First day of the week</string>
     <string name="week_start_note">The week view starts on it. Until you pick one, it follows the phone\'s language.</string>
     <string-array name="week_start_days">
@@ -199,6 +208,7 @@
     <string name="custom_server">Server</string>
     <string name="custom_port">Port</string>
     <string name="server_insecure">Only encrypted servers are accepted: imaps:// for mail, https:// for contacts and calendars, smtps:// or smtp:// for sending.</string>
+    <string name="server_not_ascii">%1$s is not ASCII: type it in its Punycode form (xn--…), as any IDNA converter writes it.</string>
     <string name="token_refused">Token not accepted</string>
     <string name="oauth_title">Your OAuth client</string>
     <string name="oauth_message">The server does not register apps on its own. Enter the client you registered there.</string>

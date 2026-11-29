@@ -8,7 +8,7 @@ status: current
 
 The app keeps one pimdir store for every account and every domain: `collections.kind` carries the media type (`message/rfc822`, `text/vcard`, `text/calendar`) and `collections.account` groups by account, so the merged view's two filter axes are columns rather than three databases. Bodies live in a content-addressed blob directory beside the database, referenced by hash and refcounted.
 
-The schema is io-pimdir's canonical storage-draft-13 schema, handed to Java over JNI rather than transcribed; the statements run on it are the app's own text, the `pimalaya-android` shape, which SQLite 3.18 runs, so the store lives on the platform's own SQLite from Android 8.0 up and the app bundles none. The search index, index.db beside the store, is a second database on that same SQLite, written by io-pimdir's I/O-free refresh. The crate is taken without its `client` feature: compiling a second engine into every ABI would work against the app's first design goal.
+The schema is io-pimdir's canonical storage-v1 schema (pimdir storage-v1.0.0, schema version 1), handed to Java over JNI rather than transcribed; the statements run on it are the app's own text, the `pimalaya-android` shape, which SQLite 3.18 runs, so the store lives on the platform's own SQLite from Android 8.0 up and the app bundles none. The search index, index.db beside the store, is a second database on that same SQLite, written by io-pimdir's I/O-free refresh. The crate is taken with `indexer` and without `client` or `search`: compiling a second engine into every ABI would work against the app's first design goal.
 
 Every collection is reconciled by io-pimdir's sync engine, so every collection carries bindings, staged writes and conflicts. A contacts collection is reconciled against two sources, the server and the phone, which the store holds as one item with one `bindings` row per source; mail and calendar have the one source each and are otherwise the same. Nothing replaces a collection's contents: a refresh reconciles it, which is what lets a write staged before it survive it.
 
@@ -21,7 +21,12 @@ The bridge SHALL run io-pimdir's sync, upgrade and mutate coroutines, and the ap
 - THEN `PimdirSync` derives the push and the driver services its yields
 
 ### Requirement: The store's shape follows the canonical schema
-The store SHALL be created by the canonical draft-13 schema alone (0001_init.sql and `init_store_meta`), served over JNI, and SHALL NOT reconcile, widen, narrow nor rebuild a store of another shape: drafts are exact (STORAGE §4.2), and a store whose schema differs from the canonical text is refused as damaged. The statements it runs SHALL be the app's own shape, `pimalaya-android` (STORAGE §4.4: each canonical statement's name, parameters, columns and effect kept, its text free), and the store SHALL record no shape: a store the canonical statement text wrote is the same store and opens.
+The store SHALL be created by the canonical storage-v1 schema alone (0001_init.sql and `init_store_meta`), served over JNI, and SHALL NOT reconcile, widen, narrow nor rebuild a store of another shape: a store a draft wrote is refused and none is migrated (STORAGE §4.2), and a store whose schema differs from the canonical text is refused as damaged. The statements it runs SHALL be the app's own shape, `pimalaya-android` (STORAGE §4.4: each canonical statement's name, parameters, columns and effect kept, its text free). A statement of the app's own SHALL name a body by its hash and join `objects` by id, never read or write an object pointer column (`items.object`, `conflict_object`, `bindings.base_object`, `conflict_object`, `shared_object`, `queue.object`) as a hash. The store SHALL record no shape: a store the canonical statement text wrote is the same store and opens.
+
+#### Scenario: A pointer read by the app's own statement
+- GIVEN a store whose items and bindings point at their bodies by `objects.id`
+- WHEN any app read naming a body runs
+- THEN it answers the body's 52-character name, never the id (`every_pointer_read_answers_a_hash`)
 
 #### Scenario: A store whose index moved
 - GIVEN a store holding an index the canonical text does not declare
@@ -349,7 +354,7 @@ Deleting an account SHALL drop its mailboxes and their messages, whatever its ou
 - THEN none of its messages is listed
 
 ### Requirement: A placement's status is derived from the row
-The store SHALL derive what a placement owes rather than store it, by the first rule that applies (pimdir SYNC §3): conflict when either the binding or the item is conflicted, tombstone when the item is deleted and the source binds it, created when the source binds it with no base or does not bind it at all, dirty when the flags differ from the base's, both known, or a mutable kind's body differs from the base's, clean otherwise. An item no source binds and the store holds no body for SHALL be projected for nobody. A placement holding no body SHALL project below full, whatever the stored level claims.
+The store SHALL derive what a placement owes rather than store it, by the first rule that applies (pimdir SYNC §3): tombstone when the item is deleted and the source binds it, whatever conflict stands (the binding's `conflict_revision` carried, a server edit it names beating the delete), conflict when either the binding or the item is conflicted, created when the source binds it with no base or does not bind it at all, dirty when the flags differ from the base's, both known, or a mutable kind's body differs from the base's, clean otherwise. An item no source binds and the store holds no body for SHALL be projected for nobody. A placement holding no body SHALL project below full, whatever the stored level claims.
 
 #### Scenario: A staged edit
 - GIVEN an item whose body moved past the one its base holds
@@ -365,6 +370,11 @@ The store SHALL derive what a placement owes rather than store it, by the first 
 - GIVEN a stored flag set naming what the base names, in another order
 - WHEN the collection is loaded
 - THEN the placement comes back clean
+
+#### Scenario: A delete over a conflict
+- GIVEN a card two sources changed differently, standing conflicted, that one source then deletes
+- WHEN the collection is loaded for the other source
+- THEN the placement comes back a tombstone, so the delete is pushed, and the item, once retained, keeps its conflict and both bodies
 
 #### Scenario: A body a remote change dropped
 - GIVEN an item whose object a refresh released
@@ -458,12 +468,17 @@ The store SHALL keep, per collection and source, the round under way (its scope,
 - THEN the message stays, and only a round over the whole scope or a delta can find it gone
 
 ### Requirement: A load carries each message's date
-A store load SHALL carry each mail placement's `Date`, `Subject` and sender beside its state, which the bridge SHALL hand the engine as a summary holding those alone and SHALL NOT write back: a write handing it back unchanged SHALL carry no summary, leaving the stored row alone. The engine reads the date to tell a placement in a round's scope from one outside it (SYNC section 5), and the three to tell a listed member reusing a create's `Message-ID` from the create it lands (SYNC section 6).
+A store load SHALL carry each mail placement's `Date`, `Subject` and sender, and the size, attachment mark and invitation its body told, beside its state, which the bridge SHALL hand the engine as a summary holding those alone, and each file placement's summary row whole; a write handing a loaded summary back unchanged SHALL carry no summary, leaving the stored row alone. The engine reads the date to tell a placement in a round's scope from one outside it (SYNC section 5), the three to tell a listed member reusing a create's `Message-ID` from the create it lands, and the rest to keep what a held body told over what a listing states (SYNC section 6, Annex A.1, A.7).
 
 #### Scenario: A sent copy listed by the server
 - GIVEN a message sent from the app, its copy staged in Sent
 - WHEN Sent's listing brings the copy the provider filed
 - THEN the staged copy lands on it and is not pushed a second time
+
+#### Scenario: A listing stating another size
+- GIVEN a message whose body the store holds, its size read from it
+- WHEN the server lists it with a size of its own
+- THEN the stored size and attachment mark stay the body's
 
 ### Requirement: A local action is visible before any sync
 Every action a user takes on an item (create, edit, flag, delete, send) SHALL be staged as a pimdir mutation, never as a direct row write, and SHALL show in every list it concerns at once, a relocation's target included. The bridge SHALL carry pimdir's `Move` and `Copy` beside `Add`, `Edit`, `SetFlags` and `Remove`, and the sync SHALL carry each staged change out as staged (pimdir SYNC section 4): a `Remove` naming a destination as a server move, one naming none as a server delete, an `Add` with an origin as a server-side copy and one without as an append, never one turned into another. A `Move` or a `Copy` of an item whose body the store does not hold SHALL be refused, staging nothing, unless the source staging it syncs the target, holding a binding or a checkpoint there (`collection_sources`, pimdir SYNC section 7), which the bridge states as `syncsTarget`. A connector that cannot carry one out, a relocation into another account's collection or any calendar relocation, SHALL reject it. A staged removal SHALL be listed nowhere. A row SHALL carry no mark of whether its change was pushed yet.
@@ -629,12 +644,17 @@ A delta's load (`owing`, pimdir SYNC §10) SHALL read the rows of the handles it
 - THEN that row and the create come back, and no other (PimdirStorageTest `anOwingLoadAnswersWhatItNamesAndWhatOwesAPush`)
 
 ### Requirement: A flag set's system flags are the row's bits
-A placement's or a base's flag set SHALL be written whole: `set_flags_known` and `set_base_flags_known` take it in the `flags` slot and write its system flags (`\Seen`, `\Answered`, `\Flagged`, `\Draft`, `\Deleted`, each by its exact bytes) as `marks` and `base_marks` (STORAGE §13), the app's `add_flags` and `add_base_flags` skip them and keep every other flag, `\seen` included, as a row, and every read answers the bits and the rows as one set. No Java reads which flag is which.
+A placement's or a base's flag set SHALL be written whole, in the row's own write: its system flags (`\Seen`, `\Answered`, `\Flagged`, `\Draft`, `\Deleted`, each by its exact bytes) as `marks` and `base_marks`, and every other flag as `items.keywords` and `bindings.base_keywords`, sorted bytewise and joined by one space, `\seen` included (STORAGE §13). The bridge SHALL compute both (`PimdirSql.flags`, io-pimdir's `codec::marks_to_int` and `codec::keywords_to_text`), refusing a flag the store cannot hold. An unknown set SHALL write `0` and `''`. Every read SHALL answer the bits and the keywords as one set. No Java reads which flag is which, and no Java builds the keywords text.
 
 #### Scenario: A read message round-trips
 - GIVEN a message listed `\Seen`
 - WHEN its write lands and the list reads it back
-- THEN its row holds bit 1 and no flag row, and it reads `\Seen` (BodyLossRacesTest, DeletedItemsTest)
+- THEN its row holds bit 1 and no keyword, and it reads `\Seen` (BodyLossRacesTest, DeletedItemsTest)
+
+#### Scenario: A set mixing system flags and keywords
+- GIVEN a placement written with `$Forwarded`, `work`, `\Seen` and `\seen`
+- WHEN it is loaded back
+- THEN it reads the four, its row holding bit 1 and the keywords `$Forwarded \seen work` (PimdirStorageTest `aFlagSetIsReadBackWhole`)
 
 ### Requirement: A store write is never read through a cursor
 A write SHALL run as a statement and count what it changed (`changes()`), its `RETURNING` clause dropped, never stepped through a cursor: a cursor runs its statement again each time it refills its window, so a delete read through one runs again past its first window. A purge whose pins a statement would return SHALL leave them to the collector's recount.
@@ -673,16 +693,21 @@ The app SHALL NOT take the owner lock nor the staging lock of pimdir STORAGE §8
 - WHEN the background job starts
 - THEN it takes no pass and writes nothing, and runs at its next schedule
 
-### Requirement: A store of another draft is not opened
-The app SHALL create its store at storage-draft-13 (`store_meta.format_version`, a `store_id` and an `incarnation` by the canonical text, `derivation` 3) and record `sync_version`, sync-draft-13, with the first engine write. It SHALL decide whether an existing store opens by io-pimdir's rules (STORAGE §6) over facts read off the file read-only, and SHALL NOT read, write nor reconcile a store another draft, another program or another sync version wrote: start-up stands aside on a screen saying the app has to be reinstalled, and the background job, the sync adapters and the time-zone receiver do nothing. The app states its conformance as `storage-draft-13 owner (own statement text), sync-draft-13 engine` (STORAGE §17).
+### Requirement: A store of another version is not opened
+The app SHALL create its store at storage-v1 (`store_meta.format_version`, schema version 1, a `store_id` and an `incarnation` by the canonical text, `derivation` 3) and record `sync_version`, sync-v1, with the first engine write. It SHALL decide whether an existing store opens by io-pimdir's rules for an owner (STORAGE §4.2, §6) over facts read off the file read-only, and SHALL NOT read, write, reconcile nor migrate a store a draft, another program, another schema version or another sync version wrote: start-up stands aside on a screen, and the background job, the sync adapters and the time-zone receiver do nothing. No store a 0.x io-pimdir wrote, every pimdir draft's, is ever migrated: the app is reinstalled over a new store. A refusal for the store's `format_version` SHALL say which of the two is the earlier, by STORAGE §4.2's order (none, then drafts by number, then releases by major, io-pimdir's `PimdirFormatOrder`), or that the order reads neither, and the screen SHALL word its advice by that order: a store a later version wrote asks for an update and is never offered for deletion; any other asks for a reinstall. The app states its conformance as `storage-v1.0.0 owner (own statement text), sync-v1.0.0 engine` (STORAGE §17).
 
-#### Scenario: A store an earlier version wrote
-- GIVEN a store created before draft-13, a draft-11 store among them
+#### Scenario: A store the previous release wrote
+- GIVEN a store at storage-draft-17, which every build on io-pimdir 0.20 wrote
 - WHEN the app starts
-- THEN it opens on the reinstall screen, and nothing in the store is written
+- THEN it opens on the reinstall screen, its reason `store-version (storage-draft-17, earlier than this app's storage-v1)`, and nothing in the store is written
 
-#### Scenario: Sync state an earlier sync draft wrote
-- GIVEN a store at storage-draft-13 whose `sync_version` is sync-draft-11
+#### Scenario: A store a later version wrote
+- GIVEN a store at storage-v2 or a later release
+- WHEN the app starts
+- THEN it opens on a screen asking for an update of the app, never for its reinstall, its reason naming the store's version later than the app's, and nothing in the store is written
+
+#### Scenario: Sync state a sync draft wrote
+- GIVEN a store at storage-v1 whose `sync_version` is sync-draft-15
 - WHEN the app starts
 - THEN it opens on the reinstall screen, and nothing in the store is written
 
@@ -759,12 +784,30 @@ Every binding SHALL record in `bindings.shared_object` the body it last agreed w
 - THEN the binding still names the body and the body stays stored
 
 ### Requirement: Two sources changing one item diverge
-The store SHALL merge a source's upsert of a mutable kind into the shared item by io-pimdir's cross-source rules (SYNC §9): a change one source made flows in, and two sources having changed the item differently diverge, the item keeping its body, recording the incoming one in `items.conflict_object` and standing conflicted for every source, the write reporting the upsert's handle in `Written.conflicted`. A message never diverges.
+The store SHALL merge a source's upsert of a mutable kind into the shared item by io-pimdir's cross-source rules (SYNC §9): a change one source made flows in, and two sources having changed the item differently diverge, the item keeping its body, recording the incoming one in `items.conflict_object` and standing conflicted for every source, the write reporting the upsert's handle in `Written.conflicted`. A load SHALL report in `Loaded.folded` each placement of a mutable kind whose item holds a body another source folded in since its binding last agreed with it (its `shared_object`, else its base, as `PimdirHub::folded` reads it), so a server edit meeting it is the collection's divergence, settled by its policy, never the source's own conflict. A message never diverges.
+
+#### Scenario: A card the phone edited, loaded for the server
+- GIVEN a card the phone edited and the store took, the server binding still agreeing with the body before
+- WHEN the engine loads the server's collection
+- THEN the card is reported folded for the server, and for the phone not
 
 #### Scenario: A card edited on the phone and on the server
 - GIVEN a card the phone edited and the store took
 - WHEN the server's listing brings its own edit of the card
 - THEN the card keeps the phone's body, records the server's and reads as conflicted, and nothing is pushed over either
+
+### Requirement: A body no item keeps is kept retained
+A body a collection's conflict policy did not adopt (SYNC §9: the item's own body `prefer-incoming` replaced, the upsert's `prefer-existing` refused, the diverging body a fill settled, or a local edit a pull dropped), and the body a retained row of a mutable kind held when an upsert carrying none revived it (STORAGE §11.1), SHALL be kept as a retained item keyed by the identity minted over the upsert's handle (`dup:<link>#<handle>`, minted again over a held key), with a public id of its own, the item's flags, deleted and retained by the upsert's source, its summary the held row, the upsert's or the one its body derives, and the write SHALL report it in `Written.overruled`. A write whose policy took the upsert's body over the item's SHALL also report the upsert's handle in `Written.adopted`, a pull, and one whose policy kept the item's body apart from it in `Written.refused`, no pull (SYNC §9). The revived row SHALL hold no body, at the level its upsert states, for the upgrade to fetch. The verdict is read off the facts io-pimdir's hub reads (`PimdirHub::reconcile_content`), which keeps its own record to the crate.
+
+#### Scenario: A file restored on its server
+- GIVEN a file the store retains with its body after its server deleted it
+- WHEN the server lists it again at a new revision, with no body
+- THEN the file revives holding none, at meta, its old body kept as a retained item of its own, and nothing is pushed
+
+#### Scenario: A collection preferring the incoming body
+- GIVEN a card collection whose policy something else set to prefer-incoming, the card changed on two sources
+- WHEN the second change lands
+- THEN the card takes it, and the body it replaced is kept as a retained item and reported overruled, the handle reported adopted
 
 ### Requirement: A round finding most of a collection gone asks first
 A round whose listing names no member while the store binds some, or finds more than half of at least 20 bound members absent (SYNC §5, §8), SHALL park rather than remove them, and the app SHALL say so once the pass ends, naming each collection and how many of its items the server no longer lists, offering to remove them too or to keep them. Removing them SHALL run the next sync of those collections accepting the absences; keeping them SHALL leave the round parked, decided again by the next pass.
@@ -801,7 +844,7 @@ Every statement the app runs on the store SHALL prepare and run on SQLite 3.18 a
 - THEN the row is inserted, then updated, keeping the invitation the first write stated
 
 #### Scenario: A store the previous build wrote
-- GIVEN a store created by io-pimdir's canonical statement text at storage-draft-13
+- GIVEN a store created by io-pimdir's canonical statement text at storage-v1
 - WHEN this build starts
 - THEN the store opens, and its rows are read and written by the app's statements
 
@@ -822,7 +865,7 @@ The app SHALL write and query index.db on the same SQLite as the store, and SHAL
 - THEN one SQLite in the process holds both files, and the search answers once the refresh's current chunk commits
 
 ### Requirement: The index is the app's own shape over FTS4
-The app SHALL keep a search index, index.db beside the store, in a shape of its own named `pimalaya-android` in `index_meta.shape` (pimdir SEARCH §2), at search-draft-13: the canonical index on SQLite 3.18, ordinary FTS4 tables in place of FTS5 over text io-pimdir folded, `unicode61` with `remove_diacritics=0` and prefixes of 2 and 3. It SHALL record in `index_meta.extraction` the revision of SEARCH §6 io-pimdir extracts under and in `index_meta.extractor` its own revision then io-pimdir's. It SHALL refuse and leave as it is an index of another shape or a later version, and rebuild one of its shape at an earlier version, under another tokenizer or schema, recording another extraction or extractor, or built from another store. The index SHALL be refreshed by io-pimdir's refresh at start, after each engine write batch and at the end of each sync, a run of at most 200 rows of the store's feed per transaction, each run a deferred transaction that takes no lock of the store.
+The app SHALL keep a search index, index.db beside the store, in a shape of its own named `pimalaya-android` in `index_meta.shape` (pimdir SEARCH §2), at search-v1: the canonical index on SQLite 3.18, ordinary FTS4 tables in place of FTS5 over text io-pimdir folded, `unicode61` with `remove_diacritics=0` and prefixes of 2 and 3, a placement naming its body by `object.id`, and no `chunk`, `thread` or `split` table. A snippet SHALL be cut from the body, and a thread's span SHALL be read from the store. The flag table SHALL hold keywords alone; `is:` and a `tag:` naming a system flag SHALL read `items.marks` as the store holds it. The app SHALL serve the canonical index statements its bridge binds and no others. It SHALL record in `index_meta.extraction` the revision of SEARCH §6 io-pimdir extracts under and in `index_meta.extractor` its own revision then io-pimdir's. It SHALL refuse and leave as it is an index of another shape or a later version, and rebuild one of its shape at an earlier version (versions ordered as SEARCH §2 says: drafts by number, every draft below every release, releases by major; one of no form the order reads refused), under another tokenizer or schema, recording another extraction or extractor, or built from another store. The index SHALL be refreshed by io-pimdir's refresh at start, after each engine write batch and at the end of each sync, a run of at most 200 rows of the store's feed per transaction, each run a deferred transaction that takes no lock of the store.
 
 #### Scenario: A sync writing while the index refreshes
 - GIVEN a refresh run reading the store
@@ -866,15 +909,20 @@ The app SHALL open every database it owns, the pimdir store and the index includ
 - THEN both are created, and every statement runs, on the platform SQLite
 
 ### Requirement: The store's writer syncs every commit
-The store's writing connection SHALL run with `synchronous = FULL` (STORAGE §4.1) once write-ahead logging is on, whatever the platform's default under logging, SHALL set `trusted_schema` off where the platform's SQLite has it (3.31 and later), and the store SHALL log the SQLite version it runs on as it opens.
+The store's writing connection SHALL run with `synchronous = FULL` (STORAGE §4.1) once write-ahead logging is on, whatever the platform's default under logging, read back on the writer, run again outside a transaction when it reads below, and the store refused when it still does (the owner's ruling of 2026-11-19), the app checking it as it checks a store of another draft, before any entry point uses the store, and standing aside on the refused-store screen worded for it (`store-sync`: the phone, not the store, and reinstalling does not help), SHALL set `trusted_schema` off where the platform's SQLite has it (3.31 and later), and the store SHALL log the SQLite version it runs on as it opens.
 
 #### Scenario: A build whose default is NORMAL
 - GIVEN a device whose platform syncs write-ahead logs NORMAL by default
 - WHEN the app opens its store
 - THEN the writer syncs at every commit, and the log names the SQLite version
 
+#### Scenario: A SQLite that does not apply the pragma
+- GIVEN a device whose writer still reads below FULL after the pragma, run twice
+- WHEN the app opens its store
+- THEN the app shows the refused-store screen saying the phone cannot keep its data safely, never crashing, and the store is never written below FULL
+
 ### Requirement: An incompatible store blocks start-up
-The app SHALL refuse to start on a store of another draft or another schema, or one it cannot open, saying the store's version is not compatible and the app must be reinstalled without keeping its data, and SHALL neither read nor write it.
+The app SHALL refuse to start on a store a draft wrote, of another version or another schema, or one it cannot open, saying the store's version is not compatible and the app must be reinstalled without keeping its data, and SHALL neither read nor write it.
 
 #### Scenario: A store from an earlier test build
 - GIVEN a store written before the app's own shape, with `STRICT` tables
@@ -1026,7 +1074,7 @@ The attachments the reader lists, and the store records stand-ins from, SHALL be
 - THEN the part is listed as first.csv and opens to what its base64 decodes to
 
 ### Requirement: The sync vectors run through the app's load and write
-The app SHALL run every case of the sync vectors of the io-pimdir it pins (pimdir SYNC §11) in a host test, on a store of its own over Android 8.0's SQLite: the case's rows seeded by the standard's own statements and plain SQL, never through the write under test; its run driven by io-pimdir's engine through the coroutines the bridge's sync, upgrade and mutate exports build, every load, lookup, verification and write served by the app's storage half and the remote scripted from the case on the wire a connector answers; its pushes, events, failure, park and rows compared as §11 says. Under format 7 a binding's `refusal` and `refused_key` are seeded and compared, and a `Refused` outcome is fed back with its reason. A case the app does not pass SHALL be listed beside the test with its reason, as `fails` when the app runs it and departs from it, as `unbound` when the bridge states no such verb, option or mutation or the case binds another kind of owner, and the test SHALL fail when a listed case passes, an unlisted one fails, a case listed unbound binds, an unlisted one cannot be bound, or a listed one is not among the vectors. At io-pimdir 0.14, 167 cases: 125 pass, 11 fail, 31 are unbound. While a case is listed `fails`, the app's `sync-draft-13 engine` statement stands short of SYNC §12 by it.
+The app SHALL run every case of the sync vectors of the io-pimdir it pins (pimdir SYNC §11) in a host test, on a store of its own over Android 8.0's SQLite: the case's rows seeded by the standard's own statements and plain SQL, never through the write under test; its run driven by io-pimdir's engine through the coroutines the bridge's sync, upgrade and mutate exports build, every load, lookup, verification and write served by the app's storage half and the remote scripted from the case on the wire a connector answers; its pushes, events, failure, park and rows compared as §11 says. Under format 7 a binding's `refusal` and `refused_key` are seeded and compared, and a `Refused` outcome is fed back with its reason; under format 8 an object stating `row` false is seeded as its file alone; under format 11 a run's `unlisted` count is compared. A case the app does not pass SHALL be listed beside the test with its reason, as `fails` when the app runs it and departs from it, as `unbound` when the bridge states no such verb, option or mutation or the case binds another kind of owner, and the test SHALL fail when a listed case passes, an unlisted one fails, a case listed unbound binds, an unlisted one cannot be bound, or a listed one is not among the vectors. The counts at io-pimdir 1.0.0 read 242 cases (format 11): 184 pass, none fails, 58 are unbound. While a case fails, the app's `sync-v1.0.0 engine` statement stands short of SYNC §12 by it.
 
 #### Scenario: A rule the Java write lacks
 - GIVEN a vector whose expected rows the Java write does not leave
@@ -1044,7 +1092,7 @@ The app SHALL run every case of the sync vectors of the io-pimdir it pins (pimdi
 - THEN the case runs, and the suite fails if it fails or cannot be bound
 
 ### Requirement: A load states the copies it offers
-A store load SHALL name, as `offered`, each placement it projects as a create for an item the source does not bind: a copy the store offers it of an item another source holds (pimdir SYNC §3, §9). Every other create is the source's own, pending or delivered, which alone the engine reports a member minted apart from (`Disagreed`, SYNC §6).
+A store load SHALL name, as `offered`, each placement it projects as a create for an item the source does not bind: a copy the store offers it of an item another source holds (pimdir SYNC §3, §9). An item under a `hash:` key, which asserts no identity another source could hold, SHALL be offered to none. Every other create is the source's own, pending or delivered, which alone the engine reports a member minted apart from (`Disagreed`, SYNC §6).
 
 #### Scenario: A message another source holds
 - GIVEN a message one source binds, and a second source listing another message under its `Message-ID`
@@ -1060,7 +1108,7 @@ The bridge SHALL hand the engine a listed page as its connector states it: a pag
 - THEN the sync fails, the round stays open on the first page's cursor, and no member is dropped
 
 ### Requirement: A change refused as it stands is held
-A change a source's server refuses as it stands (pimdir SYNC §4) SHALL be answered to the engine `Refused` with the server's text, which the engine records on the binding the change was pushed for and holds while it derives the same change, under the same key, reporting it every run (SYNC §5); any other failure SHALL stay a rejection, pushed again by the next run. The store SHALL record a refusal by the canonical `refuse_binding` and clear one by `clear_refusal`, after the batch's upserts and stamps, the reason scrubbed of credentials (STORAGE §18) before it crosses to Java, and SHALL hand the source's refusals on every load (`list_refusals`). A sync report SHALL carry each refusal once with its reason, and the app SHALL log it; no screen shows it yet.
+A change a source's server refuses as it stands (pimdir SYNC §4) SHALL be answered to the engine `Refused` with the server's text, which the engine records on the binding the change was pushed for and holds while it derives the same change, under the same key, reporting it every run (SYNC §5); any other failure SHALL stay a rejection, pushed again by the next run. A failure that is not the change's own SHALL be no refusal: the transport's, credentials refused (401, 407), a lock another client holds (423) or a quota exceeded (SYNC §4). A create the store offers a source binding nothing of the item, refused, SHALL be bound as that source's pending create with its refusal, the engine's upsert written before the refusal (SYNC §5). The store SHALL record a refusal by the canonical `refuse_binding` and clear one by `clear_refusal`, after the batch's upserts and stamps, the reason scrubbed of credentials (STORAGE §18) before it crosses to Java, and SHALL hand the source's refusals on every load (`list_refusals`). A sync report SHALL carry each refusal once with its reason, and the app SHALL log it; no screen shows it yet. Every source answers so: mail (mail, "A mail push refused as it stands is held"), contacts (carddav-sync, "A contact push refused as it stands is held"), calendars and tasks (calendar, "A calendar push refused as it stands is held").
 
 #### Scenario: A change the server will never take
 - GIVEN a staged change whose push the server refuses as it stands
@@ -1071,3 +1119,109 @@ A change a source's server refuses as it stands (pimdir SYNC §4) SHALL be answe
 - GIVEN a refusal standing on a message's binding
 - WHEN the user stages another change of it and its push is accepted
 - THEN the refusal is cleared
+
+#### Scenario: A copy offered to a source that refuses it
+- GIVEN a card one source holds, offered as a create to a second source binding nothing of it
+- WHEN the second source's server refuses the create as it stands
+- THEN the card is bound to the second source as its pending create carrying the refusal, and the next sync holds it rather than pushing it again
+
+#### Scenario: A failure that may pass
+- GIVEN a staged change whose push fails on a 401, a 407, a 423 or a quota exceeded
+- WHEN a sync pushes it
+- THEN no refusal is recorded, and the next sync pushes it again
+
+### Requirement: An item's link id follows STORAGE §9
+A card's, an entry's and a task's link id SHALL be the key pimdir STORAGE §9 assigns from the hint io-pimdir derives from its bytes (Annex A.2 to A.4): the `UID` verbatim when it is not empty once trimmed of spaces and tabs, `esc:` before a `UID` beginning with a reserved prefix (`alt:`, `hash:`, `dup:`, `part:`, `file:`, `esc:`), the `hash:` fallback over the bytes for none. The bridge SHALL hand the engine that key for every member a server or the phone lists or fetches, and the app SHALL stage a create under it; io-pimdir's engine takes the key verbatim and mints a second member under one key in a collection apart (`dup:<key>#<handle>`). A member its source already binds keeps the key the store holds (A bound member keeps its identity), a stated departure from §9's retiring of a `hash:` key that changes under its handle. A create SHALL be pushed under its stated `UID` (the one leading `esc:` stripped), and a create keyed by a key the writer derived (`hash:`, `dup:`, `alt:`) under a fresh name, never under the key.
+
+#### Scenario: A UID that looks like a derived key
+- GIVEN a server card whose `UID` is `hash:0123`
+- WHEN it is listed
+- THEN its link id is `esc:hash:0123`
+
+#### Scenario: A blank UID
+- GIVEN a server card whose `UID` is spaces, and one with no `UID`
+- WHEN they are listed
+- THEN each link id is `hash:` and sixteen hexadecimal digits
+
+### Requirement: A DAV body is stored as served
+A CardDAV or CalDAV body SHALL be stored and hashed as the bytes its server sent, whatever their encoding. The bridge reads a multiget's body as io-webdav hands it, as UTF-8 text with each ill-formed sequence replaced by U+FFFD; a body holding U+FFFD SHALL be read again by GET, whose bytes are the server's, and bytes that are not UTF-8 SHALL cross the bridge in base64 beside the text the phone is shown, the text read lossily. A phone edit or an app edit of such a body SHALL NOT be pushed: the app edit is refused before it is staged, the phone's rows are put back from the store, and any add or update whose stored body is not UTF-8 is answered refused at the push; each is logged. (As decided by the owner, Q2.)
+
+#### Scenario: A Latin-1 vCard 2.1
+- GIVEN a CardDAV server answering a card holding the byte 0xE9
+- WHEN the card is read
+- THEN the store keeps those bytes under their hash, and an edit of the card is refused rather than written to the server
+
+### Requirement: A relocation stating its member's handle lands its create
+When an accepted relocating remove states the handle its member took in the destination (`PimdirPushResult::assigned`: an IMAP `COPYUID`, a Graph move's new id), the store SHALL apply the engine's `LandPlacement` in the batch recording the outcome: the provisional create's binding moves to the stated handle, based on the flags the relocated member carries (the base of the member removed, which the operation states), the item's body and the outcome's revision (`land_binding`). When the source already binds that handle in the collection, the store SHALL record the create delivered instead (pimdir SYNC §4).
+
+#### Scenario: A message moved on IMAP
+- GIVEN a message moved into Trash, the server answering `COPYUID` with UID 812
+- WHEN the push's outcome is written
+- THEN Trash's create is bound under 812 at once, never withdrawn for a later listing to bring (MailMoveTest `aMoveStatingItsCopyUidLandsTheTargetCreateOnIt`)
+
+#### Scenario: A flag change staged before the move
+- GIVEN a message flagged on the server, its flags changed on the phone, then moved before a sync, the server answering `COPYUID`
+- WHEN the push's outcome is written
+- THEN the landed create's base holds the flags the server held, so the next sync pushes the phone's flags instead of pulling the server's back over them (sync vector 214)
+
+### Requirement: A binding keeps the server's object id
+A mail binding SHALL record the id its server gives the message's content, as the source last stated it with the member's meta (`bindings.server_object_id`): Gmail's message id, JMAP's `Email/id`, Graph's message id; an IMAP source states none (io-imap reads no `EMAILID`). A load SHALL hand it back, and a lookup SHALL answer each holder with the id its binding of the asking source states. Two bindings of one source stating different ids SHALL never share a body by link id (pimdir SYNC §6).
+
+#### Scenario: Two messages sharing a Message-ID
+- GIVEN two messages with one `Message-ID`, subject, date and sender, each stating its own server id, one held in full
+- WHEN the other is upgraded
+- THEN its body is fetched, never linked from the first (MessageIdNamingTest `twoMessagesStatingTheirServerIdsNeverShareABody`, vectors 199 and 200)
+
+### Requirement: A copy or a move into a collection no source syncs is refused
+A copy or a move SHALL stage its create under the source syncing its target, the run's own where it syncs it (a server-side copy), another otherwise (no origin), and SHALL be refused with `target-unsynced`, staging nothing, when no source syncs the target (SYNC §7). A mailbox the roster declares is synced by the server source from the roster's read on (A roster registers every mailbox its server declares), and so is a book (A roster registers every book its server declares), so a move or a copy into one no pass listed is the server's own, carrying its origin. No app path stages a card's copy or move as one today (the books dialog places a card as a membership row or a fresh create): the rule holds at the store for any that comes.
+
+#### Scenario: A message moved into a mailbox never listed
+- GIVEN an Archive the roster declares, the filter leaving it unticked and no pass having listed it
+- WHEN a message is moved into it
+- THEN the move is staged as the server's own create, its tombstone naming the Archive as its destination (MailMoveTest `aBodilessMoveIntoAMailboxNeverListedIsTheServersOwn`)
+
+#### Scenario: A card copied or moved into a book never listed
+- GIVEN a Home book the roster declares, unsubscribed and never listed, read by a contacts pass or an account's commit
+- WHEN a card of a synced book is copied or moved into it
+- THEN its create is staged in Home under the server source, a move tombstoning the card it leaves (CardMoveTest `aCardCopiedIntoABookNeverListedIsTheServersOwn` and `aCardMovedIntoABookNeverListedIsTheServersOwn`, AccountCommitTest `aBookCommittedUnsubscribedTakesACopy`)
+
+#### Scenario: A message moved into a collection no source registered
+- GIVEN a mailbox the store holds no binding nor `sources` row in, as a store written before its roster registered it
+- WHEN a message is moved or copied into it
+- THEN the move is refused (`target-unsynced`), the message staying where it was and nothing staged in the mailbox (MailMoveTest `aMoveIntoAMailboxNoSourceSyncsIsRefused`, vector 229)
+
+#### Scenario: A card copied into a book no source registered
+- GIVEN a book no roster declared, held by the store with no binding nor `sources` row
+- WHEN a card is copied into it
+- THEN the copy is refused (`target-unsynced`), nothing staged in the book (CardMoveTest `aCardCopiedIntoABookNoSourceSyncsIsRefused`)
+
+#### Scenario: A card copied into a book another source syncs
+- GIVEN a book only another source syncs
+- WHEN a card is copied into it
+- THEN its create is staged under that source, carrying no origin, so that source uploads the body the store holds (vectors 227, 228, 230)
+
+### Requirement: A roster registers every mailbox its server declares
+Each time a mail roster is read, the server source SHALL be recorded as syncing every mailbox it declares, ticked or not, as io-pimdir's `PimdirSourceStore::register` records one (STORAGE §15.6): in one owner write, each collection ensured, then a `sources` row with no checkpoint where the source holds none, a row held keeping its checkpoint. Gmail's All Mail and the outbox, which the server declares no mailbox for, SHALL NOT be registered. A registered row SHALL change nothing a pass lists or downloads: what a pass syncs is the filter's, and a row with no checkpoint, coverage or round reads as no sync state at all, so a registered mailbox's first pass, once ticked or pulled under its chip, is a full listing.
+
+#### Scenario: A trash the filter leaves unticked
+- GIVEN an account's first roster, its trash quieted by the filter
+- WHEN a pass runs
+- THEN the trash is registered under the server source and nothing of it is listed or downloaded
+
+#### Scenario: A mailbox synced before
+- GIVEN an inbox whose last round left a checkpoint
+- WHEN the roster is read again
+- THEN the inbox keeps its checkpoint, its next pass a delta
+
+### Requirement: A roster registers every book its server declares
+Each time an address book roster is read (an account's commit, the re-fetch of books a schema rebuild dropped, every contacts pass), the server source SHALL be recorded as syncing every book it declares, subscribed or not, its server switch on or off, as io-pimdir's `PimdirSourceStore::register` records one (STORAGE §15.6), in the roster's own owner write: each collection ensured, then a `sources` row with no checkpoint where the source holds none, a row held keeping its checkpoint. A pass's read, which leaves the roster as it is, SHALL register only the declared books the store holds. The on-device book and a book's phone spoke SHALL NOT be registered under the server. A registered row SHALL change nothing a pass lists or downloads: what a contacts pass syncs is the subscription and its switches, and a row with no checkpoint, coverage or round reads as no sync state at all.
+
+#### Scenario: A book left unsubscribed
+- GIVEN an account's commit, its Home book left unsubscribed
+- WHEN the books are stored
+- THEN Home is registered under the server source and nothing of it is listed or downloaded (AccountCommitTest `aBookCommittedUnsubscribedTakesACopy`)
+
+#### Scenario: A store written before the rule
+- GIVEN a store whose books were stored before they were registered
+- WHEN a contacts pass reads the roster
+- THEN every declared book the store holds is registered, a book synced before keeping its checkpoint and a book never listed holding no sync state (CardMoveTest `theRosterRegistersAndListsNothing`)

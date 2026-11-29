@@ -308,6 +308,8 @@ public final class OnboardingFlow {
         planAgain();
         discovering = true;
         openServers();
+        // NOTE: the flipper keeps its step after the auth overlay closes.
+        shell.showAuth(STEP_SIGNIN);
         search();
     }
 
@@ -2305,6 +2307,10 @@ public final class OnboardingFlow {
             if (card.server.text().isEmpty()) {
                 return host.getString(R.string.server_required);
             }
+            String unicode = Endpoints.unicodeHost(card.server.text());
+            if (unicode != null) {
+                return host.getString(R.string.server_not_ascii, unicode);
+            }
             String url = card.sending ? customSubmitUrl(card) : customUrl(card);
             if (url == null) {
                 return host.getString(R.string.server_insecure);
@@ -3568,7 +3574,8 @@ public final class OnboardingFlow {
             String asked = Oauth.fixedScope(shipped, Oauth.withTasks(shipped, scope));
             // NOTE: Google's consent page lets each permission be unticked,
             // so a domain is signed in only when its scopes come back, as
-            // asked: the full calendar scope a config names, narrowed.
+            // asked: an older grant's calendar events and list as the full
+            // calendar scope.
             Set<String> fixed = scopeSet(asked);
             for (Page member : group) {
                 Set<String> needs =
@@ -4478,7 +4485,7 @@ public final class OnboardingFlow {
                     chosenMailboxes == null
                             ? keptByDefault(mailbox)
                             : chosenMailboxes.contains(mailbox.name());
-            addChoice(card, mailbox.name(), mailbox.name(), on);
+            addChoice(card, mailbox.label(), mailbox.name(), on);
         }
 
         shell.showAuth(STEP_BOOKS);

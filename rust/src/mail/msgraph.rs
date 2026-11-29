@@ -11,7 +11,7 @@
 //!
 //! Mail itself is listed by band: a first chunk, a widening and the fill
 //! list only the band they lack by `/messages` on `sentDateTime`, named by
-//! the summary `$select`. A step walks the account by keyset ([`StepAsk`]).
+//! the summary `$select`.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -54,14 +54,13 @@ use io_msgraph::v1::{
             send_mail::MsgraphMailSendMime,
         },
     },
-    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphSend},
+    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphSend, MsgraphSendError},
 };
 
 use io_pimdir::summary::{
     PimdirAddress, PimdirSummary,
-    mail::{PimdirMailSummary, decode, derive_meta, message_id},
+    mail::{PimdirMailSummary, derive_meta, message_id},
 };
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -71,11 +70,11 @@ use crate::{
         msgraph::{Msgraph, graph_url, parse_graph_url, relative},
         throttle::WAIT_BUDGET,
     },
-    error::{BridgeError, converged},
+    error::{BridgeError, converged, coroutine_error},
     mail::{
-        Mailbox,
+        Mailbox, SendFailure,
         listing::{Floor, GRAPH_PAGE, Listing, MailPage, MailRequest, Named, Scope, flags, utc},
-        source_path,
+        path_label, path_segment, source_path,
     },
 };
 
@@ -118,7 +117,8 @@ impl<H: Host> Msgraph<'_, H> {
         Ok(())
     }
 
-    /// The mail folders as `(id, mailbox)`, each named by its `/`-joined path.
+    /// The mail folders as `(id, mailbox)`, each named by its `/`-joined path
+    /// of names, each name escaped ([`path_segment`]) so two never meet.
     ///
     /// Ancestors' names first, as IMAP names a hierarchy. Graph v1.0 tells no
     /// role: each is asked for by its well-known name, recognised by id. Only
@@ -149,7 +149,7 @@ impl<H: Host> Msgraph<'_, H> {
         let mut pending: Vec<(String, MsgraphMailFolder)> = self
             .folder_pages(&auth, first)?
             .into_iter()
-            .map(|folder| (folder.display_name.clone(), folder))
+            .map(|folder| (path_segment(&folder.display_name), folder))
             .collect();
 
         let mut mailboxes = Vec::new();
@@ -159,7 +159,10 @@ impl<H: Host> Msgraph<'_, H> {
                     .map_err(|err| err.to_string())?;
                 let first = self.run(coroutine)?;
                 for child in self.folder_pages(&auth, first)? {
-                    pending.push((format!("{path}/{}", child.display_name), child));
+                    pending.push((
+                        format!("{path}/{}", path_segment(&child.display_name)),
+                        child,
+                    ));
                 }
             }
 
@@ -170,6 +173,7 @@ impl<H: Host> Msgraph<'_, H> {
             mailboxes.push((
                 folder.id,
                 Mailbox {
+                    label: path_label(&path),
                     name: path,
                     role: role.into(),
                 },
@@ -267,14 +271,15 @@ impl<H: Host> Msgraph<'_, H> {
         Ok(())
     }
 
-    /// Moves one message into the folder `to` (a folder id); one gone
-    /// stays gone ([`converged`]).
-    pub fn relocate_message(&mut self, id: &str, to: &str) -> Result<(), BridgeError> {
+    /// Moves one message into the folder `to` (a folder id), answering the
+    /// id Graph gives the moved message, a move changing it; one gone stays
+    /// gone ([`converged`]) and states none.
+    pub fn relocate_message(&mut self, id: &str, to: &str) -> Result<Option<String>, BridgeError> {
         let auth = HttpAuthBearer::new(self.token);
         let coroutine =
             MsgraphMessageMove::new(&auth, "me", id, to).map_err(|err| err.to_string())?;
-        converged(self.run(coroutine))?;
-        Ok(())
+        let moved = converged(self.run(coroutine))?;
+        Ok(moved.map(|message| message.id).filter(|id| !id.is_empty()))
     }
 
     /// Copies one message into the folder `to` (a folder id), failing
@@ -330,12 +335,31 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// Sends one RFC 5322 message, Graph filing the copy in `Sent Items`
     /// itself.
-    pub fn send_message(&mut self, raw: &[u8]) -> Result<(), BridgeError> {
+    ///
+    /// A failure past the request written whole with no status read back
+    /// may have sent it ([`SendFailure::taken`]): only a request never
+    /// built did not.
+    pub fn send_message(&mut self, raw: &[u8]) -> Result<(), SendFailure> {
         let auth = HttpAuthBearer::new(self.token);
-        let coroutine =
-            MsgraphMailSendMime::new(&auth, "me", raw).map_err(|err| err.to_string())?;
-        self.run(coroutine)?;
-        Ok(())
+        let coroutine = MsgraphMailSendMime::new(&auth, "me", raw)
+            .map_err(|err| SendFailure::unsent(err.to_string()))?;
+        match self.try_run(coroutine) {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(SendFailure {
+                taken: !matches!(
+                    err,
+                    MsgraphSendError::ParseUrl(_)
+                        | MsgraphSendError::SerializeRequest(_)
+                        | MsgraphSendError::InvalidRequest(_)
+                        | MsgraphSendError::Api(_)
+                ),
+                error: coroutine_error(&err),
+            }),
+            Err(error) => Err(SendFailure {
+                taken: self.client.sent(),
+                error,
+            }),
+        }
     }
 }
 
@@ -456,11 +480,7 @@ impl<H: Host> Msgraph<'_, H> {
                 self.delta_page(folder, None, scope)
             }
             Listing::Round { cursor: None, .. } => {
-                let ceiling = Ceiling {
-                    until: scope.until.clone(),
-                    ..Default::default()
-                };
-                self.band_page(folder, scope, ceiling)
+                self.band_page(folder, scope, Ceiling::default())
             }
             Listing::Round {
                 cursor: Some(cursor),
@@ -484,6 +504,10 @@ impl<H: Host> Msgraph<'_, H> {
 
     /// One page of a band listed by `/messages`, newest `sentDateTime` first,
     /// below the ceiling, the next resuming below the oldest it reached.
+    ///
+    /// The first page has none, the scope's floor alone: a message is
+    /// submitted after its `Date`, so a ceiling on `sentDateTime` would miss
+    /// one the band holds by its `Date`.
     ///
     /// No checkpoint: a band round keeps the source's, and a first chunk
     /// lands before any delta link exists. Every page is narrowed (SYNC
@@ -772,7 +796,8 @@ fn changes(
             continue;
         }
         let marks = marks(&row.message);
-        items.push(Named::unnamed(row.message.id, marks));
+        let id = row.message.id;
+        items.push(Named::unnamed(id.clone(), marks).with_server_object_id(id));
     }
 }
 
@@ -804,7 +829,8 @@ fn named(message: MsgraphMessage, scope: &Scope, items: &mut Vec<Named>) {
         return;
     }
     let flags = marks(&message);
-    items.push(Named::new(message.id, flags, summary));
+    let id = message.id;
+    items.push(Named::new(id.clone(), flags, summary).with_server_object_id(id));
 }
 
 /// The header fields a summary reads, among those a row lists.
@@ -825,8 +851,9 @@ const SUMMARY_FIELDS: [&str; 9] = [
 /// A row listing its header fields is named off them, each from its first
 /// entry, by the derivation a body is read with (pimdir STORAGE Annex
 /// A.1). A row listing none is named from `internetMessageId`, read as a
-/// `Message-ID` field is, and from what Graph decodes: the date is
-/// `sentDateTime`, never the reception. Either way the attachment mark is
+/// `Message-ID` field is, and from what Graph decodes, the subject taken
+/// as Graph serves it (never decoded again) and the date `sentDateTime`,
+/// never the reception. Either way the attachment mark is
 /// Graph's own `hasAttachments` and the size the MAPI one
 /// [`MESSAGE_EXPAND`] asks for, the only property it expands.
 fn graph_summary(message: &MsgraphMessage) -> PimdirMailSummary {
@@ -860,7 +887,11 @@ fn graph_summary(message: &MsgraphMessage) -> PimdirMailSummary {
     PimdirMailSummary {
         message_id: message.internet_message_id.as_deref().and_then(message_id),
         in_reply_to: Vec::new(),
-        subject: message.subject.as_deref().map(decode).unwrap_or_default(),
+        subject: message
+            .subject
+            .as_deref()
+            .map(|subject| subject.trim_matches([' ', '\t']).to_string())
+            .unwrap_or_default(),
         sender: first.as_ref().map(|address| address.address.clone()),
         sender_name: first.and_then(|address| address.name),
         date: message.sent_date_time.as_deref().and_then(utc),
@@ -907,63 +938,11 @@ fn permanent_delete_url(id: &str) -> Result<Url, BridgeError> {
     ))
 }
 
-/// The `$select` of a step's listing: what places a message (its folder),
-/// what orders it and moves the frontier (its `Date`), and its reception,
-/// which tells an import from a timely message. The size rides along as
-/// [`MESSAGE_EXPAND`], for the bodies' batches.
-const STEP_SELECT: &str = "id,sentDateTime,receivedDateTime,parentFolderId";
-
-/// How many more messages than the step's count one listing asks for:
-/// the ids held at the frontier, and those out of scope.
-const STEP_SLACK: usize = 25;
-
 /// The most declared bytes one `$batch` of bodies asks for.
 pub const BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A message declared larger than this is read alone, by a plain GET.
 pub const ALONE_BYTES: u64 = 1024 * 1024;
-
-/// What a step asks: how many messages, below which frontier and from
-/// which bound, in which folders, the store holding which.
-pub struct StepAsk<'a> {
-    /// The folders stepped, by id: the account's but the trash, the junk,
-    /// the mailboxes kept whole; the one folder a filtered view steps.
-    pub folders: &'a [String],
-    /// Whether the step lists that one folder alone.
-    pub alone: bool,
-    /// The account's frontier, [`None`] for the first step.
-    pub frontier: Option<&'a str>,
-    /// The account's bound, [`None`] for all mail.
-    pub bound: Option<&'a str>,
-    /// About how many messages to bring.
-    pub count: usize,
-}
-
-/// One message a step brought.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StepMessage {
-    /// Its Graph id.
-    pub id: String,
-    /// Its folder, by id.
-    pub folder: String,
-    /// Its `Date`, as the store sorts it.
-    pub date: String,
-    /// When it was received, in milliseconds since the epoch.
-    pub received: Option<i64>,
-    /// The MAPI size Graph states for it.
-    pub size: Option<u64>,
-    /// Whether the store binds it already: its body is not read again.
-    pub held: bool,
-}
-
-/// What a step brought, and whether nothing older is left.
-#[derive(Debug, Default)]
-pub struct Stepped {
-    /// The messages, newest `Date` first.
-    pub messages: Vec<StepMessage>,
-    /// Whether nothing older is left.
-    pub exhausted: bool,
-}
 
 /// What a read of some bodies brought ([`Msgraph::read_sources`]).
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -1000,27 +979,8 @@ pub enum Inner {
     Failed(String),
 }
 
-/// Graph steps: the keyset walk of a step and the read of its bodies.
+/// Graph bodies: messages read whole into files.
 impl<H: Host> Msgraph<'_, H> {
-    /// One step of a Graph account ([`Self::list_step`]), its bodies not
-    /// held read into files of `dir` ([`Self::read_sources`]) with the sizes
-    /// its listing stated.
-    pub fn step(
-        &mut self,
-        ask: &StepAsk,
-        dir: &Path,
-    ) -> Result<(Stepped, Vec<GraphFetched>), BridgeError> {
-        let stepped = self.list_step(ask)?;
-        let wanted: Vec<(String, Option<u64>)> = stepped
-            .messages
-            .iter()
-            .filter(|message| !message.held)
-            .map(|message| (message.id.clone(), message.size))
-            .collect();
-        let fetched = self.read_sources(&wanted, dir)?.fetched;
-        Ok((stepped, fetched))
-    }
-
     /// Some messages read whole into files of `dir`: their sizes first,
     /// 20 to a `$batch`, then their bodies batched by them
     /// ([`Self::read_sources`]).
@@ -1038,128 +998,6 @@ impl<H: Host> Msgraph<'_, H> {
             .map(|id| (id.clone(), sizes.get(id).copied()))
             .collect();
         self.read_sources(&wanted, dir)
-    }
-
-    /// One step of a Graph account (docs B.13), newest `Date` first.
-    ///
-    /// `count` below the frontier, with ties ([`with_ties`]), less those held
-    /// there or out of the stepped folders. A keyset, never `nextLink`: a full
-    /// page resumes at its oldest `Date`, that second included, ids seen out.
-    fn list_step(&mut self, ask: &StepAsk) -> Result<Stepped, BridgeError> {
-        if ask.alone {
-            let folder = ask.folders.first().map(String::as_str);
-            return self.walk(folder, ask);
-        }
-
-        match self.walk(None, ask) {
-            // NOTE: on `InefficientFilter` or a 504, each folder is walked.
-            Err(err) if inefficient(&err) => {
-                log::debug!("graph step lists each folder: {err}");
-            }
-            walked => return walked,
-        }
-
-        let mut merged = Vec::new();
-        let mut exhausted = true;
-        for folder in ask.folders {
-            let walked = self.walk(Some(folder), ask)?;
-            exhausted &= walked.exhausted;
-            merged.extend(walked.messages);
-        }
-        merged.sort_by(|a, b| b.date.cmp(&a.date));
-        let kept = with_ties(&merged, ask.count);
-        exhausted &= kept == merged.len();
-        merged.truncate(kept);
-        Ok(Stepped {
-            messages: merged,
-            exhausted,
-        })
-    }
-
-    /// The keyset walk of one listing, the account's or a folder's.
-    fn walk(&mut self, folder: Option<&str>, ask: &StepAsk) -> Result<Stepped, BridgeError> {
-        let top = (ask.count + STEP_SLACK).min(GRAPH_PAGE as usize) as u32;
-        let mut band = Band {
-            since: ask.bound.map(String::from),
-            until: ask.frontier.map(String::from),
-            inclusive: true,
-        };
-        let mut seen = HashSet::new();
-        let mut messages = Vec::new();
-        let mut cut: Option<String> = None;
-
-        loop {
-            let page = self.dated(folder, &band, top)?;
-            let ids: Vec<String> = page.iter().map(|message| message.id.clone()).collect();
-            let held = self.client.held(&ids)?;
-            let full = page.len() >= top as usize;
-            let mut fresh = 0;
-            let mut oldest: Option<String> = None;
-            for message in page {
-                if !seen.insert(message.id.clone()) {
-                    continue;
-                }
-                fresh += 1;
-                let Some(date) = message.sent_date_time.as_deref().and_then(utc) else {
-                    continue;
-                };
-                if cut.as_deref().is_some_and(|cut| date.as_str() < cut) {
-                    return Ok(Stepped {
-                        messages,
-                        exhausted: false,
-                    });
-                }
-                oldest = Some(date.clone());
-
-                let Some(parent) = placed(&message, folder, ask) else {
-                    continue;
-                };
-                let held = held.contains(&message.id);
-                if held && ask.frontier == Some(date.as_str()) {
-                    continue;
-                }
-                messages.push(StepMessage {
-                    received: message
-                        .received_date_time
-                        .as_deref()
-                        .and_then(|raw| raw.parse::<Timestamp>().ok())
-                        .map(|received| received.as_millisecond()),
-                    size: message
-                        .single_value_extended_properties
-                        .first()
-                        .and_then(|size| size.value.trim().parse().ok()),
-                    id: message.id,
-                    folder: parent,
-                    date: date.clone(),
-                    held,
-                });
-                if messages.len() == ask.count {
-                    cut = Some(date);
-                }
-            }
-
-            if !full {
-                return Ok(Stepped {
-                    messages,
-                    exhausted: true,
-                });
-            }
-            match oldest {
-                Some(oldest) if fresh > 0 => {
-                    band.until = Some(oldest);
-                    band.inclusive = true;
-                }
-                // NOTE: a whole page of one second seen already: on below it.
-                _ if band.inclusive && band.until.is_some() => band.inclusive = false,
-                // NOTE: undated messages alone, which no keyset goes below.
-                _ => {
-                    return Ok(Stepped {
-                        messages,
-                        exhausted: true,
-                    });
-                }
-            }
-        }
     }
 
     /// Reads some messages whole into files of `dir`, by `$batch` calls.
@@ -1225,7 +1063,10 @@ impl<H: Host> Msgraph<'_, H> {
             if !again.is_empty() {
                 let delay = Duration::from_secs(wait).min(WAIT_BUDGET);
                 log::debug!("graph batch: {} throttled, waiting {delay:?}", again.len());
-                self.client.host.sleep(delay);
+                if let Err(err) = self.client.host.sleep(delay) {
+                    log::debug!("graph batch: wait cut short ({err})");
+                    return Ok(GraphSources { fetched, gone });
+                }
                 batches.push_front(again);
             }
         }
@@ -1256,29 +1097,6 @@ impl<H: Host> Msgraph<'_, H> {
         let auth = HttpAuthBearer::new(self.token);
         let coroutine = MsgraphBatch::new(&auth, &requests).map_err(|err| err.to_string())?;
         Ok(self.run(coroutine)?.responses)
-    }
-
-    /// One page of the account's messages, or of one folder's, newest
-    /// `Date` first, within `band`, `top` at most, with [`STEP_SELECT`].
-    fn dated(
-        &mut self,
-        folder: Option<&str>,
-        band: &Band,
-        top: u32,
-    ) -> Result<Vec<MsgraphMessage>, BridgeError> {
-        let filter = band.filter();
-        let params = MsgraphMessagesListParams {
-            top: Some(top),
-            select: Some(STEP_SELECT),
-            expand: Some(MESSAGE_EXPAND),
-            filter: filter.as_deref(),
-            orderby: Some("sentDateTime desc"),
-            ..Default::default()
-        };
-        let auth = HttpAuthBearer::new(self.token);
-        let coroutine = MsgraphMessagesList::new(&auth, "me", folder, &params)
-            .map_err(|err| err.to_string())?;
-        Ok(self.run(coroutine)?.value)
     }
 
     /// One `$batch` of `$value` GETs, each answer by its id.
@@ -1337,38 +1155,6 @@ impl<H: Host> Msgraph<'_, H> {
         }
         Ok(sizes)
     }
-}
-
-/// Whether a listing failed the way the per-folder fallback answers: a
-/// filter Graph finds too costly over the whole mailbox, or a timeout.
-fn inefficient(err: &BridgeError) -> bool {
-    err.status == Some(504) || err.message.contains("InefficientFilter")
-}
-
-/// How many of some messages, newest first, a step keeps: `count`, and
-/// every one after sharing the last one's `Date`.
-fn with_ties(newest_first: &[StepMessage], count: usize) -> usize {
-    let Some(last) = count.checked_sub(1).and_then(|at| newest_first.get(at)) else {
-        return newest_first.len();
-    };
-    count
-        + newest_first[count..]
-            .iter()
-            .take_while(|message| message.date == last.date)
-            .count()
-}
-
-/// The folder a listed message belongs to when the step takes it: the
-/// folder listed, or on the account's listing one of the stepped ones.
-fn placed(message: &MsgraphMessage, folder: Option<&str>, ask: &StepAsk) -> Option<String> {
-    if let Some(folder) = folder {
-        return Some(folder.to_string());
-    }
-    message
-        .parent_folder_id
-        .as_ref()
-        .filter(|parent| ask.folders.contains(parent))
-        .cloned()
 }
 
 /// Writes one message's bytes to its file of `dir`.

@@ -15,6 +15,8 @@ import org.json.JSONObject;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.pimalaya.account.MergedFilter;
+import org.pimalaya.account.PimDomain;
 import org.pimalaya.calendar.CalendarEngine;
 import org.pimalaya.calendar.RemoteAccount;
 import org.pimalaya.client.Account;
@@ -36,6 +38,7 @@ import org.pimalaya.client.SyncReport;
 import org.pimalaya.pimdir.HeldActions;
 import org.pimalaya.pimdir.ItemFixtures;
 import org.pimalaya.pimdir.PimdirAccount;
+import org.pimalaya.pimdir.PimdirCollections;
 import org.pimalaya.pimdir.PimdirDb;
 import org.pimalaya.pimdir.PimdirHash;
 import org.pimalaya.pimdir.PimdirStorage;
@@ -85,6 +88,9 @@ public class MailMoveTest {
         /** The page a mailbox lists, by name, else {@link #listed} as a round. */
         final Map<String, JSONObject> pages = new HashMap<>();
 
+        /** The UID a relocation of a handle states it took ({@code COPYUID}). */
+        final Map<String, String> copyUids = new HashMap<>();
+
         /** The account's driver, on this server. */
         final MailEngine engine;
 
@@ -94,6 +100,11 @@ public class MailMoveTest {
 
         /** A server whose driver holds {@code session}, null for none. */
         Server(MailSession session) {
+            this(session, accountId);
+        }
+
+        /** A server of {@code account}, its driver holding {@code session}. */
+        Server(MailSession session, String account) {
             engine =
                     new MailEngine(
                             pimdir,
@@ -101,7 +112,7 @@ public class MailMoveTest {
                                     new AccountClient(), new ContactClient(),
                                     new CalendarClient(), this, new OfflineClient()),
                             session,
-                            accountId);
+                            account);
         }
 
         @Override
@@ -122,9 +133,10 @@ public class MailMoveTest {
         }
 
         @Override
-        public void relocate(MailSession session, MessageRef message, String target) {
+        public String relocate(MailSession session, MessageRef message, String target) {
             refuseGone(message.id());
             calls.add("relocate " + message.mailbox() + " " + message.id() + " " + target);
+            return copyUids.get(message.id());
         }
 
         @Override
@@ -261,7 +273,7 @@ public class MailMoveTest {
         assertEquals("the target holds it, live", "0",
                 scalar("SELECT deleted FROM items WHERE collection = ? AND link_id = '42'", trash));
         assertEquals("with the summary the store holds of it", "Hello",
-                scalar("SELECT subject FROM mail_summary WHERE item = (SELECT id FROM items WHERE collection = ? AND link_id = '42')",
+                scalar("SELECT title FROM summary WHERE item = (SELECT id FROM items WHERE collection = ? AND link_id = '42')",
                         trash));
 
         List<MailStore.StoredMessage> rows = MailFixtures.merged(store, 10);
@@ -269,21 +281,95 @@ public class MailMoveTest {
         assertEquals("Trash", rows.get(0).mailbox);
     }
 
+    /**
+     * A move into a mailbox the roster declares and no pass listed is the
+     * server's own (pimdir SYNC §7): the roster registers it as synced by the
+     * server (STORAGE §15.6), so its create carries the origin a server move
+     * needs, the message's body not held.
+     */
     @Test
-    public void aBodilessMoveIntoAMailboxNeverSyncedIsRefused() throws Exception {
+    public void aBodilessMoveIntoAMailboxNeverListedIsTheServersOwn() throws Exception {
         String archive = store.collectionOf(EMAIL, "Archive");
+        stager().mutateMove(inbox, "42", archive);
+
+        assertEquals("the target holds it, live", "0",
+                scalar("SELECT deleted FROM items WHERE collection = ? AND link_id = '42'",
+                        archive));
+        JSONObject source =
+                new JSONObject(
+                                stager().serve(
+                                        new JSONObject()
+                                                .put("op", "load")
+                                                .put("collection", inbox)
+                                                .toString()))
+                        .getJSONArray("placements")
+                        .getJSONObject(0);
+        assertEquals("tombstone", source.getString("status"));
+        assertEquals(archive, source.getJSONObject("origin").getString("collection"));
+    }
+
+    /**
+     * A move into a collection no source syncs is refused, staging nothing
+     * (pimdir SYNC §7, vector 229): no source could push its create. A
+     * mailbox no roster declared, as one a store held before its roster
+     * registered it.
+     */
+    @Test
+    public void aMoveIntoAMailboxNoSourceSyncsIsRefused() throws Exception {
+        String elsewhere = PimdirAccount.collectionId(accountId, "Elsewhere");
+        new PimdirCollections(pimdir, context)
+                .ensure(elsewhere, EMAIL, PimdirSummary.MAIL, "Elsewhere");
         try {
-            stager().mutateMove(inbox, "42", archive);
-            throw new AssertionError("a move no body nor origin could deliver stages");
+            stager().mutateMove(inbox, "42", elsewhere);
+            throw new AssertionError("a move no source could push stages");
         } catch (PimalayaException refused) {
-            assertTrue(refused.getMessage(), refused.getMessage().contains("42"));
+            assertTrue(refused.getMessage(), refused.getMessage().contains("no source syncs"));
         }
 
         assertEquals("the source stays live", "0",
                 scalar("SELECT deleted FROM items WHERE collection = ? AND link_id = '42'", inbox));
         assertNull("nothing lands in the target",
                 scalar("SELECT deleted FROM items WHERE collection = ? AND link_id = '42'",
-                        archive));
+                        elsewhere));
+    }
+
+    /**
+     * A delete into a trash the filter leaves unticked, which no pass ever
+     * listed, is staged as a move and pushed as the server's relocation
+     * (pimdir SYNC §7): the roster registers every mailbox its server
+     * declares as synced by it (STORAGE §15.6), and listing the trash stays
+     * the filter's choice.
+     */
+    @Test
+    public void aDeleteIntoATrashNeverListedIsStagedAndPushed() throws Exception {
+        String email = "joe@example.com";
+        store.replaceMailboxes(
+                email, List.of(new Mailbox("INBOX", "inbox"), new Mailbox("Trash", "trash")));
+        String account = new PimdirAccount(context).idOf(email);
+        String joeInbox = store.collectionOf(email, "INBOX");
+        String joeTrash = store.collectionOf(email, "Trash");
+        file(joeInbox, named("9", "Bye"));
+        assertFalse("the trash is unticked",
+                MergedFilter.of(context, PimDomain.MAIL).chosen(joeTrash));
+
+        MailStore.StoredMessage row = null;
+        for (MailStore.StoredMessage message : MailFixtures.merged(store, 10)) {
+            if (message.collection.equals(joeInbox)) {
+                row = message;
+            }
+        }
+        assertEquals(MailStager.Deletion.MOVED, stager().stageDelete(row));
+        assertEquals("the trash shows it at once", "0",
+                scalar("SELECT deleted FROM items WHERE collection = ? AND link_id = '9'",
+                        joeTrash));
+
+        Server server = new Server(null, account);
+        server.listed = new JSONArray().put(named("9", "Bye"));
+        sync(server, joeInbox);
+
+        assertEquals(List.of("relocate INBOX 9 Trash"), server.calls);
+        assertNull("the trash is still never listed",
+                scalar("SELECT checkpoint FROM sources WHERE collection = ?", joeTrash));
     }
 
     /**
@@ -336,7 +422,7 @@ public class MailMoveTest {
                 PimdirSummary.mail(
                         "m9@example.org", "Offset", "", "a@example.org", null,
                         "2026-10-07T08:00:00Z", 12, false);
-        summary.getJSONObject("mail").put("date", "2026-10-07T10:00:00+02:00");
+        summary.put("date", "2026-10-07T10:00:00+02:00");
 
         stager().mutateAdd(
                 sent,
@@ -347,9 +433,9 @@ public class MailMoveTest {
                 "2026-10-07T08:00:00Z");
 
         String row =
-                "FROM mail_summary WHERE item = (SELECT id FROM items"
+                "FROM summary WHERE item = (SELECT id FROM items"
                         + " WHERE collection = ? AND link_id = 'm9@example.org')";
-        assertEquals("Offset", scalar("SELECT subject " + row, sent));
+        assertEquals("Offset", scalar("SELECT title " + row, sent));
         assertNull("no date of another shape", scalar("SELECT date " + row, sent));
     }
 
@@ -385,6 +471,32 @@ public class MailMoveTest {
         assertNull("the target's create is withdrawn, the arrival brings it",
                 scalar("SELECT link_id FROM items WHERE collection = ?", trash));
         assertTrue(MailFixtures.merged(store, 10).isEmpty());
+    }
+
+    /**
+     * A move whose server states the UID the message took in the target
+     * ({@code COPYUID}, pimdir SYNC §4) lands the target's create on it in
+     * the push's own write: bound there at once, never withdrawn for a later
+     * listing to bring, which could land it on another message stating the
+     * same Message-ID.
+     */
+    @Test
+    public void aMoveStatingItsCopyUidLandsTheTargetCreateOnIt() throws Exception {
+        stager().mutateMove(inbox, "42", trash);
+
+        Server server = new Server();
+        server.listed = new JSONArray().put(named("42", "Hello"));
+        server.copyUids.put("42", "812");
+        sync(server, inbox);
+
+        assertEquals(List.of("relocate INBOX 42 Trash"), server.calls);
+        assertEquals(
+                "the target's create bound under the stated UID",
+                "812",
+                scalar("SELECT b.handle FROM bindings b JOIN items i ON i.id = b.item"
+                        + " WHERE i.collection = ?", trash));
+        assertEquals("and live", "0",
+                scalar("SELECT deleted FROM items WHERE collection = ?", trash));
     }
 
     @Test
@@ -695,7 +807,7 @@ public class MailMoveTest {
                 server.calls);
         assertNotNull("still in the trash", rowIn("Trash"));
         assertEquals("with its body", PimdirHash.of(OPENED),
-                scalar("SELECT object_hash FROM items WHERE collection = ? AND link_id = '42'",
+                scalar("SELECT (SELECT o.hash FROM objects o WHERE o.id = items.object) FROM items WHERE collection = ? AND link_id = '42'",
                         trash));
     }
 
@@ -717,7 +829,7 @@ public class MailMoveTest {
                 scalar("SELECT handle FROM bindings WHERE item = (SELECT id FROM items WHERE collection = ? AND link_id = '42')",
                         trash));
         assertEquals("with its body", PimdirHash.of(OPENED),
-                scalar("SELECT object_hash FROM items WHERE collection = ? AND link_id = '42'",
+                scalar("SELECT (SELECT o.hash FROM objects o WHERE o.id = items.object) FROM items WHERE collection = ? AND link_id = '42'",
                         trash));
         assertEquals("relocate INBOX 42 Trash", server.calls.get(0));
         for (String call : server.calls) {
@@ -901,10 +1013,10 @@ public class MailMoveTest {
         Server server =
                 new Server(MailWire.session(new Account("google://jane@gmail.com", "", "t", null))) {
                     @Override
-                    public void relocate(MailSession session, MessageRef message, String target) {
-                        super.relocate(session, message, target);
+                    public String relocate(MailSession session, MessageRef message, String target) {
+                        String moved = super.relocate(session, message, target);
                         if (staged[0]) {
-                            return;
+                            return moved;
                         }
                         staged[0] = true;
                         try {
@@ -913,6 +1025,7 @@ public class MailMoveTest {
                         } catch (JSONException failure) {
                             throw new AssertionError(failure);
                         }
+                        return moved;
                     }
                 };
         server.pages.put("INBOX", delta(new JSONArray(), "h1"));
@@ -961,7 +1074,7 @@ public class MailMoveTest {
                 scalar("SELECT link_id FROM items WHERE collection = ?", sent));
         assertEquals("1", scalar("SELECT count(*) FROM items WHERE collection = ?", sent));
         assertEquals("Hi",
-                scalar("SELECT subject FROM mail_summary WHERE item IN (SELECT id FROM items WHERE collection = ?)", sent));
+                scalar("SELECT title FROM summary WHERE item IN (SELECT id FROM items WHERE collection = ?)", sent));
     }
 
     /** A self-send Gmail delivers unread stays unread, nothing pushed. */

@@ -172,7 +172,12 @@ The category row SHALL offer, after Inbox, Waiting and Someday, the categories t
 - THEN the category row offers Inbox, Waiting, Someday and test
 
 ### Requirement: Filing a capture elsewhere never loses it
-Clarifying an item into another task calendar SHALL stage, in one transaction, its edited body as an add in the target superseding the source item (pimdir STORAGE §15.3) and the source's tombstone, rather than a move: the source's delete SHALL NOT be pushed while the add is a pending create, so a refused create SHALL leave the capture on its server. The `UID` and the link id SHALL stay. When the server syncing the target holds the source item in a calendar of the same account, the next sync SHALL deliver the add by a WebDAV `MOVE` of that item into the target, `If-Match` its last-synced ETag, then a write of the edited body over it, so the `UID` never lives in two calendars (pimdir SYNC §4); a move the server answers as one it cannot do (405, 501, 404) SHALL be an upload instead, and a move refused for the `UID` or the ETag SHALL refuse the add as a refused upload does, uploading nothing. The source's delete that follows SHALL count as done when the item is already gone.
+Clarifying an item into another task calendar SHALL stage, in one transaction, its edited body as an add in the target superseding the source item (pimdir STORAGE §15.3) and the source's tombstone, rather than a move: the source's delete SHALL NOT be pushed while the add is a pending create, so a refused create SHALL leave the capture on its server. The `UID` and the link id SHALL stay. When the server syncing the target holds the source item in a calendar of the same account, the next sync SHALL deliver the add by a WebDAV `MOVE` of that item into the target, `If-Match` its last-synced ETag, then a write of the edited body over it, so the `UID` never lives in two calendars (pimdir SYNC §4); a move the server answers as one it cannot do (405, 501, 404) SHALL be an upload instead, and a move refused for the `UID` or the ETag SHALL refuse the add as a refused upload does, uploading nothing. The source's delete that follows SHALL count as done when the item is already gone. A to-do whose body is kept as its server sent it, bytes that are not UTF-8 (calendar "An entry that is not UTF-8 is kept as served"), SHALL NOT be filed elsewhere: the add would carry its text, U+FFFD where the bytes were; the move is refused, nothing staged in either calendar (owner decision of 2026-11-18).
+
+#### Scenario: A Latin-1 to-do filed elsewhere
+- GIVEN a to-do in Work stored as Latin-1 bytes and a second task calendar, Home
+- WHEN it is filed into Home
+- THEN the move is refused, nothing is uploaded nor moved, and Work still holds it
 
 #### Scenario: Another calendar
 - GIVEN an Inbox item in Work and a second task calendar, Home
@@ -249,11 +254,11 @@ The Tasks tab SHALL carry two chip rows. The category row, first, SHALL begin wi
 - THEN In progress lists both, and with Waiting on, the Waiting item alone
 
 ### Requirement: A task's STATUS is a view
-In progress SHALL list the open tasks carrying `STATUS:IN-PROCESS` (RFC 5545 3.8.1.11), and every other list SHALL mark such a task In progress; the task page SHALL set it, writing `STATUS:IN-PROCESS`, and clear it, writing `STATUS:NEEDS-ACTION`. Done SHALL list the `COMPLETED` tasks and Cancelled the `CANCELLED` ones; a row's tick there SHALL reopen the task, writing `STATUS:NEEDS-ACTION` and clearing `COMPLETED` and `PERCENT-COMPLETE`, its categories kept. A new task SHALL carry no `STATUS`, a task carrying none reading as `NEEDS-ACTION`.
+In progress SHALL list the open tasks carrying `STATUS:IN-PROCESS` (RFC 5545 3.8.1.11), and every other list SHALL mark such a task In progress; the task page SHALL set it, writing `STATUS:IN-PROCESS`, and clear it, writing `STATUS:NEEDS-ACTION`. Done SHALL list the `COMPLETED` tasks and Cancelled the `CANCELLED` ones; a tap on a row's avatar there SHALL reopen the task, writing `STATUS:NEEDS-ACTION` and clearing `COMPLETED` and `PERCENT-COMPLETE`, its categories kept. A new task SHALL carry no `STATUS`, a task carrying none reading as `NEEDS-ACTION`.
 
 #### Scenario: A task ticked by mistake
 - GIVEN a Waiting item
-- WHEN its row's tick is tapped, then Done is on and its tick tapped again
+- WHEN its row's avatar is tapped, then Done is on and its avatar tapped again
 - THEN it carries `STATUS:NEEDS-ACTION` and no `COMPLETED`, and the Waiting chip lists it
 
 #### Scenario: Under way
@@ -262,12 +267,17 @@ In progress SHALL list the open tasks carrying `STATUS:IN-PROCESS` (RFC 5545 3.8
 - THEN the tab lists it, and with no chip on its row says In progress
 
 ### Requirement: A task opens on its page
-Tapping a task's row SHALL open its page, an open Inbox item opening the clarify flow instead; the row's tick SHALL close or reopen it, an open Inbox item carrying the Inbox glyph there instead, which opens the clarify flow on it. The page SHALL take the entry page's shape: Details (the title, the notes, the priority), When (the due date), Progress (the status, To do, In progress, Done or Cancelled, and who a Waiting For item waits on), Organise (the GTD list, none, Inbox, Waiting or Someday; the categories; the task it sits under), the mail it came from, and its calendar. Each row SHALL open a dialog; a field the task has not got SHALL be hidden until its section's add button reveals it; a save SHALL write what moved as one edit, the status included: Done writing `STATUS:COMPLETED` and its `COMPLETED` time, Cancelled `STATUS:CANCELLED`, To do and In progress `NEEDS-ACTION` and `IN-PROCESS`, clearing `COMPLETED` and `PERCENT-COMPLETE` from a closed task.
+Tapping a task's row SHALL open its page, an open Inbox item opening the clarify flow instead. The row SHALL lead with the task's own avatar: its title's initial on a hue derived from the title, so the tasks of one list tell apart. A tap on the avatar SHALL close the task, or reopen a closed one; an open Inbox item under the Inbox chip SHALL carry the Inbox glyph in the letter's place, and a tap on it SHALL open the clarify flow on it. A done task's avatar SHALL keep its hue and show a check in the letter's place, a cancelled one's a cross, the row dimmed; a picked row's avatar SHALL be the accent disc and its check, as in every list. The page SHALL take the entry page's shape: Details (the title, the notes, the priority), When (the due date), Progress (the status, To do, In progress, Done or Cancelled, and who a Waiting For item waits on), Organise (the GTD list, none, Inbox, Waiting or Someday; the categories; the task it sits under), the mail it came from, and its calendar. Each row SHALL open a dialog; a field the task has not got SHALL be hidden until its section's add button reveals it; a save SHALL write what moved as one edit, the status included: Done writing `STATUS:COMPLETED` and its `COMPLETED` time, Cancelled `STATUS:CANCELLED`, To do and In progress `NEEDS-ACTION` and `IN-PROCESS`, clearing `COMPLETED` and `PERCENT-COMPLETE` from a closed task.
 
 #### Scenario: A tap on a next action
 - GIVEN a next action listed with no chip on
-- WHEN its row is tapped outside the tick
+- WHEN its row is tapped outside the avatar
 - THEN its page opens and the task is still open
+
+#### Scenario: A tap on the avatar
+- GIVEN a next action titled Call Ann, its row's avatar showing C
+- WHEN the avatar is tapped
+- THEN the task carries `STATUS:COMPLETED`, and its row under Done shows a check on the avatar in C's place
 
 #### Scenario: Done from the page
 - GIVEN a task's page
@@ -290,3 +300,11 @@ Pulling the Tasks list down SHALL sync the calendars, within the filter, as the 
 - GIVEN a task created on the phone, on a Google Tasks list, shown in the Tasks tab
 - WHEN a sync pushes it and the task is then ticked in the list
 - THEN the task is closed, no unknown handle being reported
+
+### Requirement: A task push refused as it stands is held
+A task push the server refuses as it stands (a CalDAV, Google Tasks or Microsoft To Do status naming the request, no quota nor rate limit) SHALL be answered refused, held on its binding and reported every sync, the list's other changes pushed, as a calendar push is (calendar, "A calendar push refused as it stands is held"). A task gone (404) stays gone first, a 412 the stale guard, and a create refused for its `UID` (Fastmail's 403) or in conflict (409) stays staged for the next sync.
+
+#### Scenario: A capture refused as it stands
+- GIVEN three captures filed in a CalDAV calendar, the server answering one create 400
+- WHEN the calendar syncs
+- THEN the other two land, the refused one is recorded on its binding and reported, and the next sync asks the server nothing for it

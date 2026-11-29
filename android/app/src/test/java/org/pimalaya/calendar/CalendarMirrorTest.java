@@ -272,15 +272,51 @@ public class CalendarMirrorTest {
         try (Cursor cursor =
                 items.readable()
                         .rawQuery(
-                                "SELECT link_id, object_hash FROM items"
+                                "SELECT link_id, (SELECT o.hash FROM objects o WHERE o.id = items.object)"
+                                        + " FROM items"
                                         + " WHERE collection = ? AND deleted = 0"
-                                        + " AND retained_at IS NULL AND object_hash IS NOT NULL",
+                                        + " AND retained_at IS NULL AND object IS NOT NULL",
                                 new String[] {COLLECTION})) {
             while (cursor.moveToNext()) {
                 bodies.put(cursor.getString(0), items.body(cursor.getString(1)));
             }
         }
         return bodies;
+    }
+
+    /** The revision the store's phone binding of {@code handle} agreed at. */
+    private String phoneRevision(String handle) {
+        try (Cursor cursor =
+                new PimdirItems(pimdir)
+                        .readable()
+                        .rawQuery(
+                                "SELECT b.base_revision FROM bindings b JOIN items i"
+                                        + " ON i.id = b.item WHERE i.collection = ?"
+                                        + " AND b.handle = ? AND b.source = ?",
+                                new String[] {
+                                    COLLECTION, handle, PimdirStorage.sourceOf(SPOKE)
+                                })) {
+            return cursor.moveToFirst() ? cursor.getString(0) : null;
+        }
+    }
+
+    /**
+     * A phone edit the pass reads is stamped at the revision its listing named,
+     * the one the store records, so the next pass reads no change (SYNC §5).
+     */
+    @Test
+    public void aReadPhoneEditListsAtTheRevisionTheStoreRecorded() {
+        projected("ev-1.ics", STANDUP);
+        edit(id(events().get(0)), Events.TITLE, "Mine now");
+
+        phonePass();
+        String recorded = phoneRevision("ev-1.ics");
+        assertEquals("0", events().get(0).get(Events.DIRTY));
+        assertEquals(recorded, events().get(0).get(Events.SYNC_DATA1));
+
+        phonePass();
+        assertEquals(recorded, phoneRevision("ev-1.ics"));
+        assertTrue(stored().get("ev-1.ics").contains("SUMMARY:Mine now\r\n"));
     }
 
     private static long at(String local, ZoneId zone) {
@@ -378,7 +414,8 @@ public class CalendarMirrorTest {
         Map<String, Object> event = events().get(0);
         String handle = String.valueOf(event.get(Events._SYNC_ID));
         assertTrue(handle.endsWith(".ics"));
-        String body = stored().get(handle);
+        // NOTE: keyed by its UID (STORAGE §9), the phone's handle apart.
+        String body = stored().get(String.valueOf(event.get(Events.UID_2445)));
         assertNotNull(body);
         assertTrue(body.contains("SUMMARY:Lunch\r\n"));
         assertTrue(body.contains("UID:" + event.get(Events.UID_2445) + "\r\n"));
@@ -465,7 +502,15 @@ public class CalendarMirrorTest {
         phonePass();
         phonePass();
 
-        assertEquals(1, new PimdirStorage(pimdir).loadConflicts(SPOKE).size());
+        // NOTE: the server's edit was folded into the item before the phone
+        // pass met the phone's, so the two are the collection's divergence,
+        // the item's conflict, offered on the server's binding with the
+        // phone's body (SYNC §5, §9, sync-draft-15). The second pass's
+        // triage merges it over the item conflict's ancestor, never over the
+        // phone binding's base, which is the phone's own body.
+        List<JSONObject> offered = new PimdirStorage(pimdir).loadConflicts(COLLECTION);
+        assertEquals(1, offered.size());
+        assertTrue(offered.get(0).getString("remoteVcard").contains("SUMMARY:Phone\r\n"));
         assertEquals("Phone", events().get(0).get(Events.TITLE));
         assertTrue(stored().get("ev-1.ics").contains("SUMMARY:Server\r\n"));
     }

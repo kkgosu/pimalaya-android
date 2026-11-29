@@ -21,7 +21,10 @@ use io_pimdir::{
         PimdirStatus,
     },
     reference::{PimdirEndpoint, PimdirReferenceOrigin, PimdirReferenceRole},
-    search::query::PimdirQuery,
+    search::{
+        coverage::{PimdirSearchTemporal, PimdirSearchUnread},
+        query::PimdirQuery,
+    },
     summary::{
         self, PimdirAddress, PimdirSummary, file::PimdirFileSummary, mail::PimdirMailSummary,
     },
@@ -32,6 +35,7 @@ use crate::{
     offline::shape as store_shape,
     search::{
         compile::{Compiled, Sort},
+        coverage,
         find::{self, Answer, Hit},
         floor::{FLOOR, Floor},
         held::{self, Held},
@@ -51,7 +55,7 @@ fn json(path: &Path) -> Json {
 }
 
 /// An index.db beside a store at `dir`, the store attached, on the floor.
-fn index(dir: &Path) -> Floor {
+pub(crate) fn index(dir: &Path) -> Floor {
     let mut floor = Floor::open(&dir.join("index.db"));
     let store = dir.join("pimdir.db");
     floor.exec(&format!(
@@ -72,7 +76,7 @@ fn served(name: &str) -> String {
 
 /// Builds the index if empty and folds the whole feed, a run a
 /// transaction, at `now`; answers the runs.
-fn refreshed(floor: &mut Floor, dir: &Path, now: i64, batch: usize) -> usize {
+pub(crate) fn refreshed(floor: &mut Floor, dir: &Path, now: i64, batch: usize) -> usize {
     refreshed_in(floor, dir, now, batch, "UTC")
 }
 
@@ -162,9 +166,16 @@ fn served_index_sql_holds_to_the_sqlite_floor() {
             continue;
         };
         let ends = Vec::new();
-        let mut compiled = Compiled::new(&parsed, ends, Vec::new(), 0, jiff::tz::TimeZone::UTC);
-        for sort in [Sort::Date, Sort::Name] {
-            let select = compiled.select(sort, Some((10, 0)));
+        let mut compiled = Compiled::new(
+            &parsed,
+            ends,
+            Vec::new(),
+            Vec::new(),
+            0,
+            jiff::tz::TimeZone::UTC,
+        );
+        for sort in [Sort::NewestFirst, Sort::Title] {
+            let select = compiled.select(sort, Some((10, 0)), None);
             texts.extend(checked("statement", case["query"].to_string(), &select));
         }
         for matches in &compiled.matches {
@@ -200,6 +211,40 @@ fn served_index_sql_holds_to_the_sqlite_floor() {
         failures.len(),
         failures.join("\n"),
     );
+}
+
+/// Every canonical search statement the bridge or its vector runners bind
+/// by name is one the shape serves, and the shape serves no canonical one
+/// they do not bind.
+#[test]
+fn every_name_the_bridge_binds_is_served() {
+    let sources = [
+        include_str!("compile.rs"),
+        include_str!("coverage.rs"),
+        include_str!("find.rs"),
+        include_str!("held.rs"),
+        include_str!("lists.rs"),
+        include_str!("refresh.rs"),
+        include_str!("../ffi/search.rs"),
+        include_str!("tests.rs"),
+    ];
+    let canonical: BTreeMap<&str, &str> = io_pimdir::sql::search::all().collect();
+    let served = shape::statements();
+    let mut bound = BTreeSet::new();
+    for name in canonical.keys() {
+        let literal = format!("\"{name}\"");
+        if sources.iter().any(|source| source.contains(&literal)) {
+            assert!(served.contains_key(name), "{name} is bound and not served");
+            bound.insert(*name);
+        }
+    }
+    for name in shape::BOUND {
+        assert!(
+            canonical.contains_key(name),
+            "{name} is no canonical statement"
+        );
+        assert!(bound.contains(name), "{name} is served and never bound");
+    }
 }
 
 #[test]
@@ -252,7 +297,7 @@ fn every_index_fork_names_the_canonical_text_it_rewrites() {
 }
 
 /// One placement, the owner's write of what a source listed.
-fn placement(
+pub(crate) fn placement(
     collection: &str,
     handle: &str,
     link_id: &str,
@@ -278,6 +323,7 @@ fn placement(
         conflict_object: None,
         base: None,
         origin: None,
+        server_object_id: None,
     }
 }
 
@@ -324,11 +370,12 @@ fn mail_summary(row: &Json, addresses: &[Json]) -> PimdirSummary {
 }
 
 /// Builds the vectors' fixture store at `dir` through io-pimdir's owner,
-/// as io-pimdir's own suite does (tests/search.rs), then takes out of the
-/// blob directory the body of each item stating `unreadable` (SEARCH §11).
+/// as io-pimdir's own suite does (tests/search.rs), each property it states
+/// added by the owner (STORAGE §4.3), then takes out of the blob directory
+/// the body of each item stating `unreadable` (SEARCH §11).
 fn build(spec: &Path, dir: &Path) {
     let store = json(&spec.join("vectors/search/store.json"));
-    assert_eq!(store["v"], 2, "store.json at another version");
+    assert_eq!(store["v"], 3, "store.json at another version");
     let mut unreadable = Vec::new();
     let mut kinds = BTreeMap::new();
     let mut stand_ins = BTreeSet::new();
@@ -367,12 +414,16 @@ fn build(spec: &Path, dir: &Path) {
                 .unwrap()
                 .for_account(account)
                 .for_source(source["source"].as_str().unwrap())
+                .unwrap()
                 .write(ops)
                 .unwrap();
         }
     }
 
-    let mut owner = PimdirStore::open(dir).unwrap().for_source("vectors");
+    let mut owner = PimdirStore::open(dir)
+        .unwrap()
+        .for_source("vectors")
+        .unwrap();
     for item in store["items"].as_array().unwrap() {
         let collection = item["collection"].as_str().unwrap();
         let link_id = item["link_id"].as_str().unwrap();
@@ -460,6 +511,14 @@ fn build(spec: &Path, dir: &Path) {
             .unwrap()
             .expect("the reference links");
     }
+
+    for property in store["properties"].as_array().into_iter().flatten() {
+        let seq = property["seq"].as_i64().unwrap();
+        let key = property["key"].as_str().unwrap();
+        let value = property["value"].as_str().unwrap();
+        let added = owner.add_property(seq, key, value).unwrap();
+        assert!(added, "{key}={value:?} lands on seq {seq}");
+    }
     drop(owner);
 
     let blobs = PimdirReader::open(dir).unwrap().blobs();
@@ -469,7 +528,7 @@ fn build(spec: &Path, dir: &Path) {
 }
 
 /// An RFC 3339 instant in UTC as Unix seconds.
-fn unix(instant: &str) -> i64 {
+pub(crate) fn unix(instant: &str) -> i64 {
     jiff::Timestamp::strptime("%Y-%m-%dT%H:%M:%SZ", instant)
         .or_else(|_| instant.parse::<jiff::Timestamp>())
         .unwrap()
@@ -496,6 +555,9 @@ fn unbound(case: &Json) -> Option<&'static str> {
     if case["sort"] == "relevance" {
         return Some("relevance: the shape ranks nothing and refuses the order (SEARCH §8.2)");
     }
+    if case["sort"] == "oldest-first" || case["sort"] == "sender" {
+        return Some("an order the app does not offer (proposal D4)");
+    }
     if case.get("threads").is_some() {
         return Some("a threaded listing, which the app does not offer");
     }
@@ -510,8 +572,8 @@ fn unbound(case: &Json) -> Option<&'static str> {
 fn answers(floor: &mut Floor, now: i64, case: &Json) -> Option<String> {
     let query = case["query"].as_str().unwrap();
     let sort = match case["sort"].as_str() {
-        Some("name") => Sort::Name,
-        _ => Sort::Date,
+        Some("title") => Sort::Title,
+        _ => Sort::NewestFirst,
     };
     let found = match find::hits(floor, query, sort, None, now) {
         Err(err) => return Some(format!("{query:?}: {err}")),
@@ -544,7 +606,77 @@ fn answers(floor: &mut Floor, now: i64, case: &Json) -> Option<String> {
                 && got.len() == want.len()
         }
     };
-    (!same).then(|| format!("{query:?}: {got:?}, not {want:?}"))
+    if !same {
+        return Some(format!("{query:?}: {got:?}, not {want:?}"));
+    }
+    covers(floor, now, query, case)
+}
+
+/// What a case's coverage answers on the shape (SEARCH §8.2), against what
+/// it states: the bodies out of sight, whether it is complete, the
+/// temporal axis, the horizon left and the series cut; `None` when they
+/// agree. The index is refreshed whole, so it lags by nothing.
+fn covers(floor: &mut Floor, now: i64, query: &str, case: &Json) -> Option<String> {
+    let parsed = PimdirQuery::parse(query).unwrap();
+    let got = match coverage::coverage(floor, &parsed, now) {
+        Ok(got) => got,
+        Err(err) => return Some(format!("{query:?}: coverage {err}")),
+    };
+    let mut faults = Vec::new();
+    if let Some(stated) = case.get("coverage") {
+        let want: BTreeMap<String, PimdirSearchUnread> = stated
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(kind, counts)| {
+                let count = |key: &str| counts[key].as_u64().unwrap();
+                let counts = PimdirSearchUnread {
+                    bodiless: count("bodiless"),
+                    missing: count("missing"),
+                    unparseable: count("unparseable"),
+                    encrypted: count("encrypted"),
+                };
+                (kind.clone(), counts)
+            })
+            .collect();
+        if got.local.kinds != want {
+            faults.push(format!("coverage {:?}, not {want:?}", got.local.kinds));
+        }
+    }
+    if got.local.unindexed != 0 || got.local.behind != 0 {
+        faults.push(format!(
+            "unindexed {} and behind {}",
+            got.local.unindexed, got.local.behind
+        ));
+    }
+    if let Some(complete) = case["complete"].as_bool()
+        && got.is_complete() != complete
+    {
+        faults.push(format!("complete {}, not {complete}", got.is_complete()));
+    }
+    if let Some(temporal) = case.get("temporal") {
+        let want = match temporal.as_str() {
+            Some("full") => PimdirSearchTemporal::Full,
+            _ => PimdirSearchTemporal::Bounded {
+                since: temporal["since"].as_str().map(Into::into),
+                until: temporal["until"].as_str().map(Into::into),
+                filling: temporal["filling"].as_bool().unwrap(),
+            },
+        };
+        if got.temporal != want {
+            faults.push(format!("temporal {:?}, not {want:?}", got.temporal));
+        }
+    }
+    let horizon_left = case["horizon_left"].as_bool().unwrap_or(false);
+    if got.horizon_left != horizon_left {
+        faults.push(format!("horizon_left {}", got.horizon_left));
+    }
+    if let Some(cut) = case["cut"].as_u64()
+        && got.cut != cut
+    {
+        faults.push(format!("cut {}, not {cut}", got.cut));
+    }
+    (!faults.is_empty()).then(|| format!("{query:?}: {}", faults.join(", ")))
 }
 
 /// Every case of io-pimdir's vendored queries.json the shape binds answers
@@ -559,7 +691,7 @@ fn the_search_vectors_answer_on_the_floor() {
     let _held = PimdirStore::open(dir.path()).unwrap();
     build(&spec, dir.path());
     let vectors = json(&spec.join("vectors/search/queries.json"));
-    assert_eq!(vectors["v"], 4, "queries.json at another version");
+    assert_eq!(vectors["v"], 6, "queries.json at another version");
     let now = unix(vectors["now"].as_str().unwrap());
 
     let mut floor = index(dir.path());
@@ -573,6 +705,13 @@ fn the_search_vectors_answer_on_the_floor() {
         if let Some(why) = unbound(case) {
             skipped.push(format!("{}: {why}", case["query"]));
             continue;
+        }
+        if case.get("matched").is_some() {
+            skipped.push(format!(
+                "{}: its hits run, its `matched` not, the app reporting no \
+                 match source per hit",
+                case["query"]
+            ));
         }
         if case.get("zone").is_some() {
             zoned.push(case);
@@ -652,8 +791,13 @@ fn message(id: &str, subject: &str, text: &str) -> Vec<u8> {
 }
 
 /// Files a message into INBOX as source `local`.
+///
+/// Each call opens the store anew: a test calling it, or opening the store,
+/// more than once holds one store open throughout, since a child another
+/// test forks keeps a released owner lock until its exec, and a reopen
+/// could find the store `Owned`.
 fn file_message(dir: &Path, body: Vec<u8>) {
-    let mut owner = PimdirStore::open(dir).unwrap().for_source("local");
+    let mut owner = PimdirStore::open(dir).unwrap().for_source("local").unwrap();
     owner.ensure_collection("INBOX", "message/rfc822").unwrap();
     let derived = summary::derive("message/rfc822", &body).unwrap();
     let hash = owner.hash(&body);
@@ -681,7 +825,7 @@ fn file_message(dir: &Path, body: Vec<u8>) {
 
 /// The seqs a query hits.
 fn seqs(floor: &mut Floor, query: &str) -> Vec<i64> {
-    match find::hits(floor, query, Sort::Date, None, 0).unwrap() {
+    match find::hits(floor, query, Sort::NewestFirst, None, 0).unwrap() {
         Answer::Found(hits) => hits.into_iter().map(|hit| hit.seq).collect(),
         Answer::Refused(refused) => panic!("{query:?} refused: {}", refused.message),
     }
@@ -693,6 +837,7 @@ fn seqs(floor: &mut Floor, query: &str) -> Vec<i64> {
 #[test]
 fn a_refresh_follows_the_store_in_chunks() {
     let dir = tempfile::tempdir().unwrap();
+    let _held = PimdirStore::open(dir.path()).unwrap();
     file_message(
         dir.path(),
         message("a@x", "Alpha", "the roadmap for Réunion"),
@@ -712,6 +857,7 @@ fn a_refresh_follows_the_store_in_chunks() {
     PimdirStore::open(dir.path())
         .unwrap()
         .for_source("local")
+        .unwrap()
         .write(vec![PimdirWriteOp::DropPlacement {
             collection: PimdirCollectionId("INBOX".into()),
             handle: PimdirHandle("a@x".into()),
@@ -751,7 +897,7 @@ fn an_index_of_another_shape_is_refused_and_an_older_one_rebuilt() {
         Held::Refused { .. }
     ));
     floor.exec(&format!(
-        "UPDATE index_meta SET shape = '{SHAPE}', format_version = 'search-draft-14'"
+        "UPDATE index_meta SET shape = '{SHAPE}', format_version = 'search-v2'"
     ));
     assert!(matches!(
         held::held(&mut floor).unwrap(),
@@ -777,7 +923,37 @@ fn an_index_of_another_shape_is_refused_and_an_older_one_rebuilt() {
         held::held(&mut floor).unwrap(),
         Held::Rebuild { .. }
     ));
-    floor.exec("UPDATE index_meta SET format_version = 'search-draft-13', store_id = 'other'");
+    floor.exec("UPDATE index_meta SET format_version = 'search-draft-13'");
+    assert!(matches!(
+        held::held(&mut floor).unwrap(),
+        Held::Rebuild { .. }
+    ));
+    floor.exec("UPDATE index_meta SET format_version = 'search-draft-14'");
+    assert!(matches!(
+        held::held(&mut floor).unwrap(),
+        Held::Rebuild { .. }
+    ));
+    floor.exec("UPDATE index_meta SET format_version = 'search-draft-15'");
+    assert!(matches!(
+        held::held(&mut floor).unwrap(),
+        Held::Rebuild { .. }
+    ));
+    floor.exec("UPDATE index_meta SET format_version = 'search-draft-16'");
+    assert!(matches!(
+        held::held(&mut floor).unwrap(),
+        Held::Rebuild { .. }
+    ));
+    floor.exec("UPDATE index_meta SET format_version = 'search-draft-17'");
+    assert!(matches!(
+        held::held(&mut floor).unwrap(),
+        Held::Rebuild { .. }
+    ));
+    floor.exec("UPDATE index_meta SET format_version = 'search-draft-19'");
+    assert!(matches!(
+        held::held(&mut floor).unwrap(),
+        Held::Rebuild { .. }
+    ));
+    floor.exec("UPDATE index_meta SET format_version = 'search-v1', store_id = 'other'");
     assert!(matches!(
         held::held(&mut floor).unwrap(),
         Held::Rebuild { .. }
@@ -808,6 +984,39 @@ fn an_index_of_another_shape_is_refused_and_an_older_one_rebuilt() {
     ));
 }
 
+/// Index versions are ordered as SEARCH §2 says: drafts by their number,
+/// every draft below every release, releases by their major, for this
+/// draft and for a release alike; a version of no form the order reads
+/// stands nowhere.
+#[test]
+fn index_versions_order_drafts_by_number_below_every_release() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    let draft = "search-draft-14";
+    assert_eq!(held::order("search-draft-13", draft), Some(Less));
+    assert_eq!(held::order("search-draft-9", draft), Some(Less));
+    assert_eq!(held::order("search-draft-14", draft), Some(Equal));
+    assert_eq!(held::order("search-draft-15", draft), Some(Greater));
+    assert_eq!(held::order("search-v1", draft), Some(Greater));
+
+    let release = "search-v1";
+    assert_eq!(held::order("search-draft-13", release), Some(Less));
+    assert_eq!(held::order("search-draft-99", release), Some(Less));
+    assert_eq!(held::order("search-v1", release), Some(Equal));
+    assert_eq!(held::order("search-v2", release), Some(Greater));
+    assert_eq!(held::order("search-v10", "search-v9"), Some(Greater));
+
+    for unread in [
+        "search-v01",
+        "search-v",
+        "search-draft-",
+        "search-draft-1a",
+        "other",
+    ] {
+        assert_eq!(held::order(unread, draft), None, "{unread}");
+    }
+}
+
 /// A query the language refuses answers its refusal, never hits.
 #[test]
 fn a_refused_query_answers_its_refusal() {
@@ -821,7 +1030,7 @@ fn a_refused_query_answers_its_refusal() {
         ("\"open", "unterminated-phrase"),
         (long.as_str(), "limit-exceeded"),
     ] {
-        match find::hits(&mut floor, query, Sort::Date, None, 0).unwrap() {
+        match find::hits(&mut floor, query, Sort::NewestFirst, None, 0).unwrap() {
             Answer::Refused(refused) => assert_eq!(refused.code, code, "{query:?}"),
             Answer::Found(_) => panic!("{query:?} answered"),
         }
@@ -848,9 +1057,9 @@ fn a_hit_carries_a_snippet_of_its_body() {
         &mut floor,
         &dir.path().join("objects"),
         "roadmap",
-        Sort::Date,
+        Sort::NewestFirst,
         10,
-        0,
+        None,
         0,
     )
     .unwrap() else {
@@ -905,6 +1114,7 @@ fn a_run_holds_the_store_writer_off_never() {
 #[ignore]
 fn index_weight_per_message() {
     let dir = tempfile::tempdir().unwrap();
+    let _held = PimdirStore::open(dir.path()).unwrap();
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut word = || {
         state ^= state << 13;
@@ -946,7 +1156,7 @@ fn index_weight_per_message() {
 
 /// Files a calendar object into `Calendar` as source `local`.
 fn file_entry(dir: &Path, handle: &str, body: &str) {
-    let mut owner = PimdirStore::open(dir).unwrap().for_source("local");
+    let mut owner = PimdirStore::open(dir).unwrap().for_source("local").unwrap();
     owner
         .ensure_collection("Calendar", "text/calendar")
         .unwrap();
@@ -983,6 +1193,7 @@ fn file_entry(dir: &Path, handle: &str, body: &str) {
 #[test]
 fn the_agenda_reads_occurrences_with_their_rows() {
     let dir = tempfile::tempdir().unwrap();
+    let _held = PimdirStore::open(dir.path()).unwrap();
     file_entry(
         dir.path(),
         "standup.ics",
@@ -1058,4 +1269,118 @@ fn the_agenda_reads_occurrences_with_their_rows() {
     )
     .unwrap();
     assert_eq!(week.occurrences.len(), 1);
+}
+
+/// What a query answers at `now` (Unix seconds), its hits' seqs.
+fn seqs_at(floor: &mut Floor, query: &str, now: i64) -> Vec<i64> {
+    match find::hits(floor, query, Sort::NewestFirst, None, now).unwrap() {
+        Answer::Found(hits) => hits.into_iter().map(|hit| hit.seq).collect(),
+        Answer::Refused(refused) => panic!("{query:?} refused: {}", refused.message),
+    }
+}
+
+/// The query forms io-pimdir's language gained at search-draft-17 answer
+/// on the shape (pimdir SEARCH §8): `mid:` with or without its angle
+/// brackets, an instant and the relative hours of `date:`, `label:` and
+/// `property:` over the store's item properties, and a reserved form
+/// refused as `reserved-form`, its span said.
+#[test]
+fn the_draft_17_query_forms_answer_on_the_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let _held = PimdirStore::open(dir.path()).unwrap();
+    file_message(dir.path(), message("a@x", "Alpha", "the roadmap"));
+    file_message(dir.path(), message("b@x", "Beta", "the budget"));
+    let mut floor = index(dir.path());
+    refreshed(&mut floor, dir.path(), 0, 10);
+    let alpha = seqs(&mut floor, "subject:alpha");
+    assert_eq!(alpha.len(), 1);
+
+    assert_eq!(seqs(&mut floor, "mid:a@x"), alpha);
+    assert_eq!(seqs(&mut floor, "mid:<a@x>"), alpha);
+    assert!(seqs(&mut floor, "mid:c@x").is_empty());
+
+    assert_eq!(seqs(&mut floor, "date:2026-08-01T12:00").len(), 2);
+    assert!(seqs(&mut floor, "date:2026-08-01T13:00").is_empty());
+    let one = unix("2026-08-01T13:00:00Z");
+    assert_eq!(seqs_at(&mut floor, "date:2h", one).len(), 2);
+    assert!(seqs_at(&mut floor, "date:2h", one + 3 * 3_600).is_empty());
+
+    let mut store = PimdirStore::open(dir.path())
+        .unwrap()
+        .for_source("local")
+        .unwrap();
+    assert!(
+        store
+            .add_property(alpha[0], "pimdir/label", "Receipts")
+            .unwrap()
+    );
+    assert!(store.add_property(alpha[0], "app/tag", "Q3").unwrap());
+    drop(store);
+    assert_eq!(seqs(&mut floor, "label:receipts"), alpha);
+    assert_eq!(seqs(&mut floor, "label:RECEIPTS"), alpha);
+    assert!(seqs(&mut floor, "label:invoices").is_empty());
+    assert_eq!(seqs(&mut floor, "property:app/tag=Q3"), alpha);
+    assert!(seqs(&mut floor, "property:app/tag=q3").is_empty());
+
+    match find::hits(&mut floor, "~foo", Sort::NewestFirst, None, 0).unwrap() {
+        Answer::Refused(refused) => {
+            assert_eq!(refused.code, "reserved-form");
+            assert!(!refused.message.is_empty());
+            assert_eq!((refused.start, refused.end), (0, 4));
+        }
+        Answer::Found(_) => panic!("~foo answered"),
+    }
+}
+
+/// One page of a search answered past a place, as a token.
+fn page_after(
+    floor: &mut Floor,
+    dir: &Path,
+    query: &str,
+    sort: Sort,
+    after: Option<&str>,
+) -> find::Page {
+    match find::search(floor, &dir.join("objects"), query, sort, 1, after, 0).unwrap() {
+        Answer::Found(page) => page,
+        Answer::Refused(refused) => panic!("{query:?} refused: {}", refused.message),
+    }
+}
+
+/// A search pages by the place of its last hit, never by offset (pimdir
+/// SEARCH §8.2): a hit arriving between two pages, ahead of the first one,
+/// neither repeats the first page's hit on the second nor hides the next,
+/// in both orders.
+#[test]
+fn a_hit_arriving_between_two_pages_repeats_and_hides_nothing() {
+    for sort in [Sort::NewestFirst, Sort::Title] {
+        let dir = tempfile::tempdir().unwrap();
+        let _held = PimdirStore::open(dir.path()).unwrap();
+        file_message(dir.path(), message("b@x", "Beta", "the roadmap"));
+        file_message(dir.path(), message("c@x", "Gamma", "the roadmap"));
+        let mut floor = index(dir.path());
+        refreshed(&mut floor, dir.path(), 0, 10);
+
+        let first = page_after(&mut floor, dir.path(), "roadmap", sort, None);
+        assert!(first.more);
+        let seen = first.hits[0].seq;
+
+        let arriving = "Message-ID: <a@x>\r\nSubject: Alpha\r\nFrom: Ann <ann@example.org>\r\n\
+             Date: Sun, 02 Aug 2026 12:00:00 +0000\r\n\r\nthe roadmap\r\n";
+        file_message(dir.path(), arriving.as_bytes().to_vec());
+        refreshed(&mut floor, dir.path(), 0, 10);
+
+        let second = page_after(
+            &mut floor,
+            dir.path(),
+            "roadmap",
+            sort,
+            first.cursor.as_deref(),
+        );
+        assert_eq!(second.hits.len(), 1, "{sort:?}");
+        assert_ne!(
+            second.hits[0].seq, seen,
+            "{sort:?}: the first page's hit again"
+        );
+        assert!(!second.more, "{sort:?}: nothing hidden past the second");
+    }
 }

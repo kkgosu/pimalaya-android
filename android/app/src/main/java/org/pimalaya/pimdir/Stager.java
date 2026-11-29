@@ -61,14 +61,15 @@ public abstract class Stager implements OfflineDriver {
     }
 
     /**
-     * The bodies the store holds under some link ids, replying to a lookup.
+     * The bodies the store holds under some link ids, replying to a lookup
+     * the run over {@code collection} asks, null when it named none.
      *
      * <p>Asked by an upgrade before fetching ({@link
      * PimdirStorage#lookupObjects}); a driver whose link ids name nothing
      * outside its collection answers fewer.
      */
-    protected JSONObject lookup(JSONArray links) throws JSONException {
-        return offline.lookupObjects(links);
+    protected JSONObject lookup(JSONArray links, String collection) throws JSONException {
+        return offline.lookupObjects(links, null, collection);
     }
 
     /**
@@ -187,7 +188,11 @@ public abstract class Stager implements OfflineDriver {
                     synchronized (locks.store) {
                         long began = System.nanoTime();
                         page.waited += began - asked;
-                        reply = lookup(yielded.getJSONArray("links")).toString();
+                        reply =
+                                lookup(
+                                                yielded.getJSONArray("links"),
+                                                yielded.optString("collection", null))
+                                        .toString();
                         page.store += System.nanoTime() - began;
                     }
                     break;
@@ -322,24 +327,53 @@ public abstract class Stager implements OfflineDriver {
     }
 
     /**
-     * Stages a move into {@code target}, carried out as a server move.
+     * Stages a move into {@code target}, a server move where its source syncs
+     * the target ({@link #mutateInto}).
      *
      * <p>A pending create there and a tombstone here, visible at once (SYNC
      * §3); the next sync of either collection carries it.
      */
     public void mutateMove(String collection, String handle, String target) throws JSONException {
-        mutate(collection, Mutation.move(handle, target, offline.syncsTarget(collection, target)));
-        staged(target);
+        mutateInto(
+                collection,
+                target,
+                Mutation.move(
+                        handle,
+                        target,
+                        offline.syncsTarget(collection, target),
+                        offline.targetSynced(target)));
     }
 
     /**
-     * Stages a copy into {@code target}, carried out as a server copy.
+     * Stages a copy into {@code target}, a server copy where its source syncs
+     * the target ({@link #mutateInto}).
      *
      * <p>A pending create there, the source kept; the next sync of the
-     * target carries it, no body uploaded.
+     * target carries it, a server copy uploading no body.
      */
     public void mutateCopy(String collection, String handle, String target) throws JSONException {
-        mutate(collection, Mutation.copy(handle, target, offline.syncsTarget(collection, target)));
+        mutateInto(
+                collection,
+                target,
+                Mutation.copy(
+                        handle,
+                        target,
+                        offline.syncsTarget(collection, target),
+                        offline.targetSynced(target)));
+    }
+
+    /**
+     * Stages a copy or a move into {@code target}, its create under the
+     * source syncing the target where the placement's does not, with no
+     * origin; refused when no source syncs it (SYNC §7).
+     */
+    private void mutateInto(String collection, String target, Mutation mutation) {
+        offline.stageInto(collection, target);
+        try {
+            mutate(collection, mutation);
+        } finally {
+            offline.unstage();
+        }
         staged(target);
     }
 
@@ -385,10 +419,31 @@ public abstract class Stager implements OfflineDriver {
     public void mutateResolve(String collection, String handle, String body,
             JSONObject summary, String sortKey, java.util.List<String> resolves,
             String ifMatch) throws JSONException {
+        requireText(collection, handle);
         mutate(
                 collection,
                 Mutation.edit(
                         handle, PimdirHash.of(body), body, summary, sortKey, resolves, ifMatch));
+    }
+
+    /**
+     * Refuses, staging nothing, a write carrying the text of what {@code
+     * handle} holds in {@code collection} when that body is kept as its
+     * server sent it, bytes that are not UTF-8: an edit of it or a copy of it
+     * made in the app (owner decision 2026-11-18).
+     */
+    public void requireText(String collection, String handle) throws JSONException {
+        // NOTE: such a body reads as text with U+FFFD where its bytes were,
+        // which a write of that text would send to a server.
+        JSONObject held = offline.loadRow(collection, handle);
+        if (held != null && held.optBoolean("lossy")) {
+            android.util.Log.w("pimalaya", "write of " + handle + " refused: not UTF-8");
+            throw new org.pimalaya.client.PimalayaException(
+                    "This item is not UTF-8 text: it is kept as its server sent it and"
+                            + " cannot be edited or copied here",
+                    null,
+                    true);
+        }
     }
 
     /** Stages a local item the remote never saw; the next sync appends it. */

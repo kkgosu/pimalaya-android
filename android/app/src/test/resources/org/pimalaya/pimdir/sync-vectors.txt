@@ -7,29 +7,6 @@
 # `unbound` that binds, an unlisted one that cannot be bound and a listed
 # one the vectors do not hold each fail the suite. The `fails` lines only go.
 
-# The write keeps no body a collection's policy did not adopt (SYNC §9):
-# no retained item, no Overruled. The app sets no policy but manual.
-fails 85-prefer-incoming-keeps-the-body-it-replaced: no retained item for the body the policy replaced, no Overruled
-fails 86-prefer-existing-keeps-the-body-it-refused: no retained item for the body the policy refused, no Overruled
-fails 90-a-fetched-conflict-body-meets-prefer-incoming: no retained item for the body the policy replaced, no Overruled
-fails 91-a-fetched-conflict-body-meets-prefer-existing: no retained item for the body the policy refused, no Overruled
-fails 104-a-second-policy-loser-is-minted-again: no retained item for the body the policy did not adopt, no Overruled
-fails 114-a-fill-settles-a-prefer-incoming-divergence: no retained item for the body the policy replaced, no Overruled
-fails 115-a-fill-settles-a-prefer-existing-divergence: no retained item for the body the policy refused, no Overruled
-
-# The write lacks the rule of STORAGE §11.1 for a retained row a listing
-# revives at meta: it keeps the retained body as the item's.
-fails 108-a-file-revived-at-meta-sets-its-retained-body-aside: the revived row keeps the retained body at full, no item set aside, no Overruled
-
-# The load names a create's origin by a statement of the app's own, which
-# leaves out a member under a tombstone and reads the account off the id.
-fails 49-a-create-beside-a-held-copy-copies-from-its-origin: the create loads with no origin, so no add is pushed
-
-# The load carries no summary but a message's date, subject and sender, so
-# what a held body told (SYNC §6) is restated from the listing.
-fails 52-a-held-body-keeps-its-size: the held message's size and attachment mark are written null
-fails 58-a-local-file-edit-is-pushed: the listing's size replaces the held body's
-
 unbound 07-a-meta-upgrade-revisits-an-unheld-claim: the bridge upgrades to the full tier alone
 unbound 08-read-only-reverts-a-delete: the bridge always pushes
 unbound 10-rekey-carries-state-by-link-id: the bridge runs no rekey
@@ -41,6 +18,23 @@ unbound 89-a-rekey-missing-most-members-parks: the bridge runs no rekey
 unbound 95-a-rekey-reusing-a-gone-handle-drops-it-first: the bridge runs no rekey
 unbound 96-a-rekey-matches-copies-at-one-revision-in-handle-order: the bridge runs no rekey
 unbound 159-a-capped-rekey-leaving-a-member-out-parks: the bridge runs no rekey
+unbound 190-a-rekey-reports-an-arrival-added: the bridge runs no rekey
+unbound 195-a-rekey-runs-the-flag-axis-on-its-listed-flags: the bridge runs no rekey
+unbound 201-a-rekey-listing-unknown-flags-keeps-the-base: the bridge runs no rekey
+unbound 202-a-rekey-listing-no-revision-carries-the-conflict: the bridge runs no rekey
+unbound 203-a-rekey-lands-a-delivered-create-on-its-member: the bridge runs no rekey
+unbound 204-a-rekey-joins-an-offered-copy-to-its-member: the bridge runs no rekey
+unbound 205-a-rekey-lands-a-pending-create-on-its-member: the bridge runs no rekey
+unbound 206-a-rekey-mints-a-member-disagreeing-with-a-pending-create-apart: the bridge runs no rekey
+unbound 207-a-rekey-carries-a-conflicted-tombstone-listed-at-its-base-revision: the bridge runs no rekey
+unbound 208-a-rekey-carries-a-conflicted-tombstone-listed-at-its-conflict-revision: the bridge runs no rekey
+unbound 209-a-rekey-records-a-tombstone-holding-an-edit-as-a-conflict: the bridge runs no rekey
+unbound 210-a-rekey-listing-a-handle-twice-keeps-its-first-entry: the bridge runs no rekey
+unbound 211-a-rekey-stores-an-arrivals-listed-body: the bridge runs no rekey
+unbound 212-a-rekey-pull-stores-its-listed-body: the bridge runs no rekey
+unbound 213-a-rekey-carries-a-tombstone-taking-the-listed-flags: the bridge runs no rekey
+unbound 235-a-rekey-giving-every-member-its-old-handle-bumps-the-generation: the bridge runs no rekey
+unbound 241-a-rekey-meeting-a-body-its-server-edited-under-the-etag-the-base-holds-carries-a-conflict: the bridge runs no rekey
 unbound 14-both-edited-prefer-remote-pulls: the bridge syncs under the manual policy alone
 unbound 15-both-edited-prefer-local-over-an-unread-body-conflicts: the bridge syncs under the manual policy alone
 unbound 33-an-item-conflict-reports-a-server-edit: the bridge syncs under the manual policy alone
@@ -48,6 +42,16 @@ unbound 83-a-body-less-pull-over-an-edit-conflicts: the bridge syncs under the m
 unbound 97-a-bodiless-arrival-landing-a-mutable-create-conflicts: the bridge syncs under the manual policy alone
 unbound 116-an-upgrade-settles-a-prefer-local-conflict-keeping-the-server-body: the bridge syncs under the manual policy alone
 unbound 117-prefer-local-keeps-the-body-it-pushes-over: the bridge syncs under the manual policy alone
+unbound 174-keep-local-pushes-over-a-change-the-source-alone-made: the bridge syncs under the manual policy alone
+unbound 175-keep-local-records-an-unread-change-the-source-alone-made: the bridge syncs under the manual policy alone
+unbound 181-prefer-remote-over-an-item-another-source-changed-meets-prefer-incoming: the bridge syncs under the manual policy alone
+unbound 182-prefer-remote-over-an-item-another-source-changed-meets-prefer-existing: the bridge syncs under the manual policy alone
+unbound 183-prefer-remote-over-an-item-another-source-changed-meets-manual: the bridge syncs under the manual policy alone
+unbound 194-a-write-draws-named-members-seqs-before-kept-bodies: the bridge syncs under the manual policy alone
+unbound 224-keep-local-pulls-a-flag-change-the-source-alone-made: the bridge syncs under the manual policy alone
+unbound 225-keep-local-drops-a-member-the-source-alone-deleted: the bridge syncs under the manual policy alone
+unbound 239-prefer-local-keeps-a-body-its-server-edited-under-the-etag-the-base-holds: the bridge syncs under the manual policy alone
+unbound 242-prefer-remote-keeps-the-edit-it-drops-for-a-body-its-server-edited-under-the-etag-the-base-holds: the bridge syncs under the manual policy alone
 unbound 62-a-delta-head-lands-an-arrival-the-round-keeps: the bridge lists no head
 unbound 63-a-removal-a-head-states-applies-at-once: the bridge lists no head
 unbound 64-a-member-a-head-named-and-a-page-lists-is-one: the bridge lists no head

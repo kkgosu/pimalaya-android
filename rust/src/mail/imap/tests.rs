@@ -36,7 +36,7 @@ use crate::{
 };
 
 /// One message of the scripted mailbox.
-struct Message {
+pub struct Message {
     uid: u32,
     /// Its `Date` header, RFC 3339.
     date: String,
@@ -54,7 +54,7 @@ impl Message {
         )
     }
 
-    fn body(&self) -> String {
+    pub fn body(&self) -> String {
         format!(
             "{}message {} {}\r\n",
             self.header(),
@@ -65,7 +65,7 @@ impl Message {
 }
 
 /// A server holding one mailbox, its answers queued as its commands come.
-struct Scripted {
+pub struct Scripted {
     messages: Vec<Message>,
     uid_next: u32,
     modseq: u64,
@@ -73,9 +73,22 @@ struct Scripted {
     chunk: usize,
     /// Whether a streamed body batch is refused (`NO`).
     refuse_batches: bool,
+    /// The UID whose streamed body a batch announces longer than any
+    /// bound, the rest of the answer following.
+    pub oversized: Option<u32>,
+    /// Whether a streamed body batch names no UID on its FETCH lines.
+    pub uidless: bool,
+    /// The tag of an `AUTHENTICATE` waiting for its response line.
+    authenticating: Option<String>,
+    /// How many times the connection was dropped.
+    pub resets: usize,
     /// What EXAMINE answers in place of opening the mailbox, `TAG` standing
     /// for the command's tag: a refusal, or the session closing.
     examine_refused: Option<&'static str>,
+    /// The capabilities a sign-in answers with.
+    pub capabilities: &'static str,
+    /// What `ENABLE` answers, `TAG` standing for the command's tag.
+    pub enable: &'static str,
     /// UIDs a search still names whose header fetch Gmail refuses (`NO`),
     /// gone meanwhile.
     gone: Vec<u32>,
@@ -85,14 +98,28 @@ struct Scripted {
     noisy: Vec<&'static str>,
     /// What `UID STORE` answers, `TAG` standing for the command's tag.
     store: &'static str,
+    /// The commands, by prefix, whose answer opens with a line no client
+    /// can decode, the rest of it following; each once.
+    broken: Vec<&'static str>,
+    /// The command, by prefix, after whose answer the connection dies
+    /// unread: the client drops it, and the next write lands on a new one,
+    /// greeted and not signed in.
+    dies_after: Option<&'static str>,
+    /// Whether the next read fails, the connection lost.
+    dead: bool,
+    /// Whether the connection signed in: one opened again has not.
+    signed_in: bool,
+    /// The tag and size of an `APPEND` literal on its way, and how many of
+    /// its octets came.
+    literal: Option<(String, usize, usize)>,
     pending: VecDeque<u8>,
-    commands: Vec<String>,
+    pub commands: Vec<String>,
     /// Every UID whose header fields were fetched, in order.
     headers_read: Vec<u32>,
 }
 
 impl Scripted {
-    fn new(messages: Vec<Message>) -> Self {
+    pub fn new(messages: Vec<Message>) -> Self {
         let uid_next = messages
             .iter()
             .map(|message| message.uid)
@@ -105,18 +132,39 @@ impl Scripted {
             modseq: 9,
             chunk: 7,
             refuse_batches: false,
+            oversized: None,
+            uidless: false,
+            authenticating: None,
+            resets: 0,
             examine_refused: None,
+            capabilities: "IMAP4rev1",
+            enable: "TAG BAD unscripted\r\n",
             gone: Vec::new(),
             garbled: Vec::new(),
             noisy: Vec::new(),
             store: "TAG OK stored\r\n",
+            broken: Vec::new(),
+            dies_after: None,
+            dead: false,
+            signed_in: true,
+            literal: None,
             pending: VecDeque::new(),
             commands: Vec::new(),
             headers_read: Vec::new(),
         }
     }
 
-    fn sent(&self, prefix: &str) -> usize {
+    /// A new connection: greeted, nothing on its way, not signed in.
+    fn greet(&mut self) {
+        self.authenticating = None;
+        self.literal = None;
+        self.signed_in = false;
+        self.pending.clear();
+        self.pending
+            .extend(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n");
+    }
+
+    pub fn sent(&self, prefix: &str) -> usize {
         self.commands
             .iter()
             .filter(|command| command.starts_with(prefix))
@@ -129,7 +177,7 @@ impl Scripted {
         uids.iter().position(|held| *held == uid).unwrap() + 1
     }
 
-    fn message(&self, uid: u32) -> Option<&Message> {
+    pub fn message(&self, uid: u32) -> Option<&Message> {
         self.messages.iter().find(|message| message.uid == uid)
     }
 
@@ -155,18 +203,54 @@ impl Scripted {
     }
 
     fn answer(&mut self, line: &str) -> String {
+        if let Some(tag) = self.authenticating.take() {
+            self.signed_in = true;
+            return format!("{tag} OK [CAPABILITY {}] signed in\r\n", self.capabilities);
+        }
         let (_, command) = line.trim_end().split_once(' ').unwrap();
         let noise = match self.noisy.iter().any(|noisy| command.starts_with(noisy)) {
             true => unreadable(99, 99),
             false => String::new(),
         };
-        noise + &self.served(line)
+        let lead = match self
+            .broken
+            .iter()
+            .position(|broken| command.starts_with(broken))
+        {
+            Some(at) => {
+                self.broken.remove(at);
+                String::from("garbage\r\n")
+            }
+            None => String::new(),
+        };
+        lead + &noise + &self.served(line)
     }
 
     fn served(&mut self, line: &str) -> String {
         let (tag, command) = line.trim_end().split_once(' ').unwrap();
         self.commands.push(command.to_string());
 
+        if command.starts_with("AUTHENTICATE PLAIN") {
+            self.authenticating = Some(tag.to_string());
+            return String::from("+ \r\n");
+        }
+        if !self.signed_in {
+            return format!("{tag} NO not signed in\r\n");
+        }
+        if command.starts_with("UID COPY ") {
+            return format!("{tag} OK copied\r\n");
+        }
+        if let Some(append) = command.strip_prefix("APPEND ") {
+            let size = append
+                .rsplit_once('{')
+                .and_then(|(_, size)| size.trim_end_matches('}').parse().ok())
+                .unwrap();
+            self.literal = Some((tag.to_string(), size, 0));
+            return String::from("+ go ahead\r\n");
+        }
+        if command.starts_with("ENABLE ") {
+            return self.enable.replace("TAG", tag);
+        }
         if command.starts_with("LIST ") {
             return format!(
                 "* LIST (\\HasNoChildren) \"/\" INBOX\r\n\
@@ -249,12 +333,20 @@ impl Scripted {
             if self.refuse_batches && items == "(UID BODY.PEEK[])" {
                 return format!("{tag} NO busy\r\n");
             }
+            let batch = items == "(UID BODY.PEEK[])";
             for uid in uids {
                 let body = self.message(uid).unwrap().body();
+                let len = match batch && self.oversized == Some(uid) {
+                    true => 10_000_000,
+                    false => body.len(),
+                };
+                let named = match batch && self.uidless {
+                    true => String::new(),
+                    false => format!("UID {uid} "),
+                };
                 reply += &format!(
-                    "* {} FETCH (UID {uid} BODY[] {{{}}}\r\n{body})\r\n",
+                    "* {} FETCH ({named}BODY[] {{{len}}}\r\n{body})\r\n",
                     self.seq(uid),
-                    body.len()
                 );
             }
         } else if items.contains("HEADER.FIELDS") {
@@ -292,12 +384,33 @@ impl Scripted {
 
 impl Host for Scripted {
     fn read(&mut self, _url: &str) -> Result<Vec<u8>, BridgeError> {
+        if self.dead {
+            self.dead = false;
+            return Err("Transport read failed: SocketException: Connection reset".into());
+        }
         let take = self.chunk.min(self.pending.len());
         Ok(self.pending.drain(..take).collect())
     }
 
     fn write(&mut self, _url: &str, bytes: &[u8]) -> Result<(), BridgeError> {
+        if let Some((tag, size, came)) = self.literal.as_mut() {
+            *came += bytes.len();
+            if *came >= *size + 2 {
+                let done = format!("{tag} OK appended\r\n");
+                self.literal = None;
+                self.pending.extend(done.into_bytes());
+            }
+            return Ok(());
+        }
         let reply = self.answer(&String::from_utf8_lossy(bytes));
+        if self
+            .dies_after
+            .is_some_and(|prefix| self.commands.last().unwrap().starts_with(prefix))
+        {
+            self.dies_after = None;
+            self.dead = true;
+            return Ok(());
+        }
         self.pending.extend(reply.into_bytes());
         Ok(())
     }
@@ -308,7 +421,11 @@ impl Host for Scripted {
 
     fn settle(&mut self, _url: &str) {}
 
-    fn reset(&mut self, _url: &str) {}
+    fn reset(&mut self, _url: &str) {
+        self.resets += 1;
+        self.dead = false;
+        self.greet();
+    }
 
     fn starttls(&mut self, _url: &str) -> Result<(), BridgeError> {
         Err("Unscripted".into())
@@ -367,7 +484,7 @@ fn day_of(instant: &str) -> Date {
     instant
         .parse::<Timestamp>()
         .unwrap()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .date()
 }
 
@@ -381,7 +498,7 @@ fn back(days: i64, hours: i64) -> String {
 
 /// `count` messages, UID `count` the newest, one a day back from the top,
 /// each received when it was sent.
-fn daily(count: u32) -> Vec<Message> {
+pub fn daily(count: u32) -> Vec<Message> {
     (1..=count)
         .map(|uid| {
             let date = back(i64::from(count - uid), 12);
@@ -394,7 +511,7 @@ fn daily(count: u32) -> Vec<Message> {
         .collect()
 }
 
-fn state(capabilities: Vec<Capability<'static>>) -> ImapState {
+pub fn state(capabilities: Vec<Capability<'static>>) -> ImapState {
     let mut state = ImapState::new(&Url::parse("imaps://jane@example.org").unwrap());
     state.capabilities = capabilities;
     state
@@ -919,6 +1036,45 @@ fn a_delta_that_skipped_a_line_keeps_its_checkpoint() {
     assert_eq!(changed, ["3"]);
 }
 
+/// Signs in to a server advertising QRESYNC whose `ENABLE` answers
+/// `enable`, then lists the INBOX from the checkpoint `7:9`.
+fn delta_after_enable(enable: &'static str) -> Scripted {
+    let mut client = Client::new(Scripted::new(daily(3)));
+    client.host.capabilities = "IMAP4rev1 CONDSTORE QRESYNC";
+    client.host.enable = enable;
+    client.host.modseq = 12;
+    let mut state = state(Vec::new());
+    client.reset(&state.url);
+    let delta: MailRequest =
+        from_str(r#"{"listing":{"kind":"delta","checkpoint":"7:9"}}"#).unwrap();
+
+    let auth = Auth::Basic {
+        login: "jane",
+        password: "secret",
+    };
+    let mut session = ImapSession::bind(&mut client, &mut state);
+    session.connect(&auth).unwrap();
+    session.list_page("INBOX", &delta).unwrap();
+    client.host
+}
+
+/// A server answering `ENABLE` with a bare `OK` did not enable QRESYNC,
+/// whatever it advertises: the delta is a full round (iCloud).
+#[test]
+fn qresync_not_named_enabled_is_not_used() {
+    let host = delta_after_enable("TAG OK enabled\r\n");
+    assert_eq!(host.sent("ENABLE "), 1);
+    assert_eq!(host.sent("SELECT INBOX (QRESYNC "), 0);
+    assert_eq!(host.sent("EXAMINE "), 1);
+}
+
+/// QRESYNC named in the `ENABLED` answer, in any case, is used.
+#[test]
+fn qresync_named_enabled_is_used() {
+    let host = delta_after_enable("* ENABLED CONDSTORE qresync\r\nTAG OK enabled\r\n");
+    assert_eq!(host.sent("SELECT INBOX (QRESYNC "), 1);
+}
+
 /// A member is named by its header, its UID only its handle.
 #[test]
 fn a_member_is_named_by_its_header_not_its_uid() {
@@ -1223,7 +1379,7 @@ impl Boxes {
                 .get_mut(&unquote(target))
                 .unwrap()
                 .push((next, id, false));
-            return format!("{tag} OK copied\r\n");
+            return format!("{tag} OK [COPYUID 7 {uid} {next}] copied\r\n");
         }
         if let Some(store) = command.strip_prefix("UID STORE ") {
             let uid: u32 = store.split_once(' ').unwrap().0.parse().unwrap();
@@ -1330,9 +1486,10 @@ fn a_relocation_run_again_after_a_lost_copy_files_one_copy() {
 
     client.host.dead = false;
     let mut again = state(vec![Capability::UidPlus]);
-    ImapSession::bind(&mut client, &mut again)
+    let assigned = ImapSession::bind(&mut client, &mut again)
         .relocate("INBOX", "1", "Archive")
         .unwrap();
+    assert_eq!(assigned, None, "no COPY ran, so no UID was stated");
 
     assert_eq!(client.host.ids("Archive"), ["m1@example.org"], "one copy");
     assert!(
@@ -1458,4 +1615,110 @@ fn a_write_refused_as_it_stands_is_told_from_one_that_may_land() {
     ImapSession::bind(&mut client, &mut state)
         .store_flag("INBOX", "2", "\\Seen", true)
         .unwrap();
+}
+
+/// A session signed in already over `client`, signing in again with a
+/// password when its connection opens again.
+fn signed<'a>(
+    client: &'a mut Client<Scripted>,
+    state: &'a mut ImapState,
+) -> ImapSession<'a, Scripted> {
+    let auth = Auth::Basic {
+        login: "jane",
+        password: "secret",
+    };
+    ImapSession::signed(client, state, auth).unwrap()
+}
+
+/// A LIST whose answer could not be read to its end leaves the rest on
+/// the connection, which opens again before the next command, so the
+/// roster after it is read whole and alone.
+#[test]
+fn a_list_left_part_unread_opens_the_connection_again() {
+    let mut client = Client::new(Scripted::new(daily(3)));
+    client.host.broken = vec!["LIST"];
+    let mut state = state(Vec::new());
+
+    assert!(list_mailboxes(&mut signed(&mut client, &mut state)).is_err());
+    let roster = list_mailboxes(&mut signed(&mut client, &mut state)).unwrap();
+
+    let names: Vec<&str> = roster.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!((names, client.host.resets), (vec!["INBOX", "Archive"], 1));
+}
+
+/// A listing failing on its EXAMINE, its SEARCH or its header FETCH with
+/// the answer part unread: the round after it runs on a connection opened
+/// again, signed in.
+#[test]
+fn a_listing_left_part_unread_opens_the_connection_again() {
+    let whole: MailRequest = from_str(r#"{"listing":{"kind":"round"}}"#).unwrap();
+    let commands = ["EXAMINE", "UID SEARCH", "UID FETCH"];
+    let mut read = Vec::new();
+    for command in commands {
+        let mut client = Client::new(Scripted::new(daily(3)));
+        client.host.broken = vec![command];
+        let mut state = state(Vec::new());
+
+        let first = signed(&mut client, &mut state).list_page("INBOX", &whole);
+        assert!(first.is_err(), "{command}");
+        let page = signed(&mut client, &mut state)
+            .list_page("INBOX", &whole)
+            .map(|page| page.items.len())
+            .map_err(|err| err.message);
+        read.push((command, page, client.host.resets));
+    }
+
+    let opened = commands.map(|command| (command, Ok(3), 1));
+    assert_eq!(read, opened);
+}
+
+/// A STORE, a COPY or an APPEND whose connection died before its answer:
+/// the next write runs on a connection opened again and signed in, where
+/// it went out on a new one nobody signed in on.
+#[test]
+fn a_write_whose_connection_died_opens_it_again() {
+    let message = b"Subject: sent\r\n\r\nbody\r\n".to_vec();
+    let commands = ["UID STORE", "UID COPY", "APPEND"];
+    let mut written = Vec::new();
+    for command in commands {
+        let mut client = Client::new(Scripted::new(daily(3)));
+        client.host.dies_after = Some(command);
+        let mut state = state(Vec::new());
+
+        let mut write = |client: &mut Client<Scripted>| {
+            let mut session = signed(client, &mut state);
+            match command {
+                "UID STORE" => session.store_flag("INBOX", "2", "\\Seen", true),
+                "UID COPY" => session.copy("INBOX", "2", "Archive"),
+                _ => session.append("Archive", message.clone(), &[]),
+            }
+        };
+        assert!(write(&mut client).is_err(), "{command}");
+        let again = write(&mut client).map_err(|err| err.message);
+        written.push((command, again, client.host.sent("AUTHENTICATE")));
+    }
+
+    let opened = commands.map(|command| (command, Ok(()), 1));
+    assert_eq!(written, opened);
+}
+
+/// A relocation answers the UID its `COPYUID` states the message took in
+/// the target (pimdir SYNC §4), so its create lands on it.
+#[test]
+fn a_relocation_answers_the_uid_its_copyuid_states() {
+    let mut client = Client::new(Boxes::new(&[
+        ("INBOX", &[(1, "m1@example.org"), (2, "m2@example.org")]),
+        ("Archive", &[]),
+    ]));
+    let mut session = state(vec![Capability::UidPlus]);
+    let assigned = ImapSession::bind(&mut client, &mut session)
+        .relocate("INBOX", "2", "Archive")
+        .unwrap();
+
+    let held: Vec<u32> = client.host.mailboxes["Archive"]
+        .iter()
+        .map(|(uid, _, _)| *uid)
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(assigned, Some(held[0].to_string()));
 }
