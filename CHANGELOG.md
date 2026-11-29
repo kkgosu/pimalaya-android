@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Windows builds after the Android Gradle Plugin upgrade by pinning the Windows AAPT2 checksum without disabling dependency verification.
+
 ### Added
 
 - Added a checksummed Gradle wrapper and Windows build setup instructions.
