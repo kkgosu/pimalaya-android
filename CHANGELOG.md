@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed Android Studio's source download verification by pinning the Gradle 8.13 source archive checksum and trusting IDE-only library source and javadoc archives in Gradle dependency verification.
 - Fixed Windows builds after the Android Gradle Plugin upgrade by pinning the Windows AAPT2 checksum without disabling dependency verification.
 
 ### Added
